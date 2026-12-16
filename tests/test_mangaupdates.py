@@ -2686,11 +2686,51 @@ class TestAnimePlanetAddresses(unittest.TestCase):
         [(key, _href, label, count)] = mu._ap_parse_profile_list_counts(html)
         self.assertEqual((key, label, count), ("manga/read", "Read", 4))
 
+    def test_class_names_are_matched_as_words_not_whole_attributes(self):
+        """A page saved after the site's scripts ran can carry extra classes;
+        @class='cardName' missed the title and @class="slCount" the count."""
+        profile = (
+            '<ul class="statList"><li class="status1"><a href="/users/u/manga/read">'
+            '<span class="slCount big">3</span></a></li></ul>'
+        )
+        self.assertEqual(mu._ap_parse_profile_list_counts(profile)[0][3], 3)
+        card = (
+            '<ul class="cardDeck cardGrid"><li data-type="manga" data-id="5">'
+            '<a class="tooltip manga5" href="/manga/x"><h3 class="cardName is-loaded">Five</h3></a></li></ul>'
+        )
+        self.assertEqual(mu.get_series_ids(mu._ap_parse_list_entries(card)), {5: "Five"})
+        not_a_title = card.replace('class="cardName is-loaded"', 'class="cardNameplate"')
+        self.assertEqual(mu._ap_parse_list_entries(not_a_title), [])
+
+    def test_card_links_resolve_against_the_site(self):
+        for href, url in (
+            ("/manga/x", "https://www.anime-planet.com/manga/x"),
+            ("https://www.anime-planet.com/manga/x", "https://www.anime-planet.com/manga/x"),
+            ("//www.anime-planet.com/manga/x", "https://www.anime-planet.com/manga/x"),
+            ("manga/x", "https://www.anime-planet.com/manga/x"),
+            ("", ""),
+            ("http://[x", "http://[x"),  # urllib cannot parse it: kept as it came, not raised
+        ):
+            with self.subTest(href):
+                [entry] = mu._ap_parse_list_entries(f'<ul class="cardDeck cardGrid">{_ap_card(1, "T", href)}</ul>')
+                self.assertEqual(entry["record"]["series"]["url"], url)
+
     def test_saved_names_are_plain_and_stay_inside_the_folder(self):
         self.assertEqual(mu._ap_saved_name("manga/read"), "manga-read")
         self.assertEqual(mu._ap_saved_name("anime/wanttowatch", 2), "anime-wanttowatch-page2")
         self.assertEqual(mu._ap_saved_name("../../Windows/System32"), "windows-system32")
         self.assertEqual(mu._ap_saved_name("///"), "list")
+
+    def test_a_profile_link_urllib_cannot_parse_stops_like_any_unreadable_entry(self):
+        html = (
+            '<ul class="statList"><li class="status1"><a href="http://[x"><span class="slCount">1</span></a></li></ul>'
+        )
+        with self.assertRaises(ValueError) as caught:
+            mu._ap_parse_profile_list_counts(html)
+        self.assertIn("Nothing was saved", str(caught.exception))
+
+    def test_a_saved_from_note_urllib_cannot_parse_is_no_note(self):
+        self.assertIsNone(mu._ap_saved_from("<!-- saved from url=(0009)http://[x -->"))
 
     def test_the_profile_owner_is_read_from_its_links(self):
         self.assertEqual(mu._ap_profile_owner("/users/Someone/manga/read"), "Someone")
@@ -2699,6 +2739,11 @@ class TestAnimePlanetAddresses(unittest.TestCase):
 
 
 # ==================== option 5: Anime-Planet pages saved in a browser ====================
+def _saved_from(url: str) -> str:
+    """The note Chrome and Edge put at the top of a "Webpage, Complete" save."""
+    return f"<!-- saved from url=({len(url):04d}){url} -->\n"
+
+
 class TestAnimePlanetImport(TempExportsCase):
     """Option 5 end to end, against pages in a temp import folder."""
 
@@ -2944,6 +2989,57 @@ class TestAnimePlanetImport(TempExportsCase):
 
         self.assertIn("hit page limit", text)
         self.assertEqual(self._exported("Reading"), {1: "A", 2: "B"})
+
+    def test_a_page_whose_noted_address_is_another_list_is_refused(self):
+        """Chrome notes the address in a "Webpage, Complete" save. A list saved
+        under another list's name, holding as many titles, used to pass."""
+        self._save("profile.html", _ap_profile(manga_reading=1))
+        for url, why in (
+            ("https://www.anime-planet.com/users/u/manga/read?per_page=560", "another list"),
+            ("https://www.anime-planet.com/users/u/manga/reading?page=2&per_page=560", "another page"),
+            ("https://www.anime-planet.com/users/someone/manga/reading", "another user"),
+        ):
+            with self.subTest(why):
+                self._save("manga-reading.html", _saved_from(url) + _ap_page(_ap_card(1, "Alpha")))
+                text = self._refused()
+                self.assertIn(f"manga-reading.html was saved from {url}", text)
+                self.assertIn("https://www.anime-planet.com/users/u/manga/reading?per_page=560", text)
+
+    def test_a_page_whose_noted_address_matches_is_read(self):
+        self._save("profile.html", _saved_from("https://www.anime-planet.com/users/U") + _ap_profile(manga_reading=1))
+        self._save(
+            "manga-reading.html",
+            _saved_from("https://www.anime-planet.com/users/U/manga/reading?per_page=560")
+            + _ap_page(_ap_card(1, "Alpha")),
+        )
+
+        self._import()
+
+        self.assertEqual(self._exported("Reading"), {1: "Alpha"})
+
+    def test_a_noted_address_off_anime_planet_or_off_the_users_pages_is_not_checked(self):
+        self._save("profile.html", _saved_from("file:///C:/Users/me/profile.html") + _ap_profile(manga_reading=1))
+        self._save("manga-reading.html", _saved_from("https://example.com/x") + _ap_page(_ap_card(1, "Alpha")))
+
+        self._import()
+
+        self.assertEqual(self._exported("Reading"), {1: "Alpha"})
+
+    def test_a_profile_noted_as_another_users_is_refused(self):
+        url = "https://www.anime-planet.com/users/someone"
+        self._save("profile.html", _saved_from(url) + _ap_profile(manga_reading=1))
+
+        self.assertIn(f"profile.html was saved from {url}", self._refused())
+
+    def test_a_page_saved_as_another_type_says_which_type_to_choose(self):
+        """A "Single File" save is profile.mhtml; asking for profile.html again
+        did not say what went wrong."""
+        self._save("profile.mhtml", "From: <Saved by Blink>")
+
+        text = self._refused()
+
+        self.assertIn("profile.mhtml is not saved as a web page", text)
+        self.assertIn("Webpage, HTML only", text)
 
     def test_the_owner_check_ignores_letter_case(self):
         self._save("profile.html", _ap_profile(manga_reading=1).replace("/users/u/", "/users/U/"))

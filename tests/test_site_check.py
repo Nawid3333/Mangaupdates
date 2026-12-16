@@ -204,6 +204,16 @@ class ApiChangeTests(unittest.TestCase):
         self.assert_only_failure(results, "Anime-Planet list")
 
 
+class MalformedLinkTests(unittest.TestCase):
+    def test_a_card_link_urllib_cannot_parse_does_not_crash_the_report(self):
+        """urljoin raises ValueError for "http://[x"; uncaught, it replaced the
+        whole report, MangaUpdates results included, with a crash report."""
+        page = AP_LIST.replace('href="/manga/berserk"', 'href="http://[x"')
+        results = run(FakeSites({("GET", AP, f"/users/{USER}/manga/read"): (200, page)}), anime_planet=True)
+        self.assertEqual(results["API search"].status, PASS)
+        self.assertEqual(results["Anime-Planet list"].status, PASS)
+
+
 class ProbeTests(unittest.TestCase):
     def test_a_search_without_a_series_id_falls_back_to_the_lists(self):
         sites = FakeSites({("POST", API, "/v1/series/search"): (200, {"hits": []})})

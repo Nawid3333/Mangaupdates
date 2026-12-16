@@ -13,7 +13,7 @@ import unicodedata
 from collections.abc import Callable
 from datetime import datetime, timedelta
 from typing import Any, NamedTuple, Protocol
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import parse_qs, urlencode, urljoin, urlsplit
 
 import httpx
 import lxml.html as lh
@@ -1985,6 +1985,16 @@ def _ap_list_path(username: str, list_type: str) -> str:
     return f"/users/{username}/{list_type}"
 
 
+def _has_class(name: str) -> str:
+    """An XPath test for an element whose class list holds `name` as a word.
+
+    @class='cardName' missed class="cardName extra" -- which a page saved
+    after the site's scripts ran ("Webpage, Complete") can carry -- and the
+    title or count it marks was then not read.
+    """
+    return f"contains(concat(' ', normalize-space(@class), ' '), ' {name} ')"
+
+
 def _ap_profile_error(position: int, detail: str) -> ValueError:
     """A profile list entry that cannot be read, said in a way that names it."""
     return ValueError(
@@ -2026,7 +2036,7 @@ def _ap_parse_profile_list_counts(page_html: str) -> list[tuple[str, str, str, i
         href = link[0].get("href", "") if link else ""
         if not href:
             raise _ap_profile_error(position, "has no link to its list")
-        count_text = link[0].xpath('.//span[@class="slCount"]/text()')
+        count_text = link[0].xpath(f".//span[{_has_class('slCount')}]/text()")
         if not count_text:
             raise _ap_profile_error(position, f"({href}) shows no item count")
         # Anime-Planet formats counts in the thousands with a comma
@@ -2042,7 +2052,10 @@ def _ap_parse_profile_list_counts(page_html: str) -> list[tuple[str, str, str, i
         # Map the URL tail back to the canonical list type key. Only the path
         # counts: a page saved from a browser (option 5) can carry absolute
         # links, and those used to come out as an unknown list.
-        key = urlsplit(href).path.lstrip("/")
+        try:
+            key = urlsplit(href).path.lstrip("/")
+        except ValueError:
+            raise _ap_profile_error(position, f"({href}) has a link that cannot be read") from None
         if key.startswith("users/"):
             key = key.split("/", 2)[-1]
         if key not in AP_LIST_TYPES:
@@ -2089,7 +2102,7 @@ def _ap_parse_list_entries(page_html: str) -> list[dict]:
     ]
     for card in cards:
         entry_id = card.get("data-id", "")
-        title_el = card.xpath(".//h3[@class='cardName']")
+        title_el = card.xpath(f".//h3[{_has_class('cardName')}]")
         title = title_el[0].text_content().strip() if title_el else ""
         if not entry_id or not title:
             continue
@@ -2105,9 +2118,17 @@ def _ap_parse_list_entries(page_html: str) -> list[dict]:
         # actually sends.
         link = card.xpath(".//a[contains(@class, 'tooltip')]")
         path = link[0].get("href", "") if link else ""
-        # A relative href gets the site prefix; an absolute one is kept as
-        # it came instead of being welded onto AP_BASE_URL.
-        url = f"{AP_BASE_URL}{path}" if path.startswith("/") else path
+        # Resolved against the site: "/manga/x" gets the site prefix and an
+        # absolute link is kept as it came. A protocol-relative
+        # "//www.anime-planet.com/manga/x", which a saved page can carry,
+        # used to be welded onto AP_BASE_URL as ".com//www.anime-planet.com/...".
+        try:
+            url = urljoin(f"{AP_BASE_URL}/", path) if path else ""
+        except ValueError:
+            # A link urllib cannot parse ("http://[x") is kept as it came,
+            # as every non-"/" link was before: the URL is only shown, and
+            # one bad link must not stop the list (or the site check).
+            url = path
         entries.append({"record": {"series": {"id": numeric_id, "title": title, "url": url}}})
     return entries
 
@@ -2382,6 +2403,10 @@ def run_anime_planet_scan(client: _ClientLike) -> None:
 _AP_SAVED_SUFFIXES = (".html", ".htm")
 _AP_PROFILE_NAME = "profile"
 _XML_DECLARATION_RE = re.compile(r"\A\s*<\?xml[^>]*\?>")
+# Chrome and Edge write the address a page came from at the top of a
+# "Webpage, Complete" save: <!-- saved from url=(0044)https://... -->.
+_SAVED_FROM_RE = re.compile(r"<!--\s*saved from url=\(\d+\)(\S+?)\s*-->", re.IGNORECASE)
+_AP_HOSTS = ("anime-planet.com", "www.anime-planet.com")
 
 
 class _ApPageToSave(NamedTuple):
@@ -2417,6 +2442,47 @@ def _ap_entry_kind(entry: dict) -> str:
     return "anime" if series.get("id", 0) >= _AP_ANIME_ID_OFFSET else "manga"
 
 
+def _ap_saved_from(page_html: str) -> tuple[str, list[str], int] | None:
+    """The Anime-Planet address a browser noted for a saved page, or None.
+
+    Returns (url, path segments in lower case, page number). Only Chrome's and
+    Edge's "Webpage, Complete" note one; any other save, or a note that does
+    not name an Anime-Planet user page, has nothing to check.
+    """
+    match = _SAVED_FROM_RE.search(page_html[:4000])
+    if not match:
+        return None
+    url = match.group(1)
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return None  # a note urllib cannot read names no page to check against
+    segments = [segment.lower() for segment in parts.path.split("/") if segment]
+    if (parts.hostname or "").lower() not in _AP_HOSTS or segments[:1] != ["users"]:
+        return None
+    page = parse_qs(parts.query).get("page", ["1"])[0]
+    return url, segments, int(page) if page.isdigit() else 0
+
+
+def _ap_check_saved_from(name: str, page_html: str, expected_url: str, *, list_page: int | None) -> None:
+    """Refuse a page whose noted address is not the one it is saved for.
+
+    A list page saved under another list's name, with as many titles as that
+    list should hold, passed every other check and exported the wrong
+    titles. `list_page` None means the profile: there only the user counts,
+    since nothing says the profile address never redirects to a sub-page.
+    """
+    saved_from = _ap_saved_from(page_html)
+    if saved_from is None:
+        return
+    url, segments, page = saved_from
+    expected = [segment.lower() for segment in urlsplit(expected_url).path.split("/") if segment]
+    profile = list_page is None
+    matches = segments[:2] == expected[:2] if profile else segments == expected and page == list_page
+    if not matches:
+        raise ValueError(f"{name} was saved from {url}, not from {expected_url}. Save {expected_url} as {name}.")
+
+
 def _ap_not_a_page(name: str) -> ValueError:
     """A saved file lxml finds no document in -- empty, or nothing but comments."""
     return ValueError(f'{name} holds no web page. Save it again, choosing "Webpage, HTML only".')
@@ -2436,11 +2502,16 @@ class _ApSavedPages:
         self.read_paths: list[str] = []
         self._read_as: dict[str, tuple[int, int]] = {}
         self._by_name: dict[str, list[str]] = {}
+        self._other: dict[str, str] = {}
         for entry in sorted(os.listdir(folder)):
             path = os.path.join(folder, entry)
+            if not os.path.isfile(path):
+                continue
             stem, suffix = os.path.splitext(entry)
-            if suffix.lower() in _AP_SAVED_SUFFIXES and os.path.isfile(path):
+            if suffix.lower() in _AP_SAVED_SUFFIXES:
                 self._by_name.setdefault(stem.lower(), []).append(path)
+            else:
+                self._other.setdefault(stem.lower(), entry)
 
     def find(self, name: str) -> str | None:
         """The saved page called `name` (.html or .htm), or None if there is none.
@@ -2450,6 +2521,13 @@ class _ApSavedPages:
         older copy, and picking one would be a guess.
         """
         paths = self._by_name.get(name.lower(), [])
+        if not paths and name.lower() in self._other:
+            # "Single File" (.mhtml), Safari's web archive or a text save:
+            # asking for name.html again would not say what went wrong.
+            raise ValueError(
+                f"{self._other[name.lower()]} is not saved as a web page. Save it again, choosing "
+                f'"Webpage, HTML only", as {name}.html.'
+            )
         if len(paths) > 1:
             names = ", ".join(f"{os.path.basename(path)} (saved {_ap_saved_at(path)})" for path in paths)
             raise ValueError(
@@ -2520,6 +2598,7 @@ def _ap_read_saved_profile(pages: _ApSavedPages, username: str) -> list[tuple[st
             f"{name} is the bot check page, not your profile. Open {url} again, "
             "wait until it shows your lists, then save it."
         )
+    _ap_check_saved_from(name, page_html, url, list_page=None)
     try:
         list_infos = _ap_parse_profile_list_counts(page_html)
     except ParserError:
@@ -2537,7 +2616,9 @@ def _ap_read_saved_profile(pages: _ApSavedPages, username: str) -> list[tuple[st
     return list_infos
 
 
-def _ap_read_saved_page(pages: _ApSavedPages, path: str, list_type: str, label: str) -> list[dict]:
+def _ap_read_saved_page(
+    pages: _ApSavedPages, path: str, username: str, list_type: str, label: str, page: int
+) -> list[dict]:
     """The entries of one saved list page, refusing a page that is not that list's."""
     name = os.path.basename(path)
     page_html = pages.read(path)
@@ -2546,6 +2627,7 @@ def _ap_read_saved_page(pages: _ApSavedPages, path: str, list_type: str, label: 
             f"{name} is the bot check page, not your {label} list. Open the list again, "
             "wait until it shows, then save it."
         )
+    _ap_check_saved_from(name, page_html, _ap_list_url(username, list_type, page), list_page=page)
     try:
         entries = _ap_parse_list_entries(page_html)
     except ParserError:
@@ -2575,7 +2657,8 @@ def _ap_verify_saved_total(entries: list[dict], count: int, label: str, paths: l
     if len(entries) > count:
         raise ValueError(
             f"The saved pages of '{label}' ({names}) hold {len(entries)} titles, more than the {count} "
-            "your saved profile counts: they were saved at different times. Save both again."
+            "your saved profile counts: they were saved at different times. Save both again, "
+            'choosing "Webpage, HTML only".'
         )
     if clamped:
         # As in option 4: the pages past MAX_LIST_PAGES were knowingly left
@@ -2609,7 +2692,7 @@ def _ap_read_saved_list(
             if pages.find(_ap_saved_name(list_type, page)) is None
         ]
         return None, missing, []
-    first = _ap_read_saved_page(pages, first_path, list_type, label)
+    first = _ap_read_saved_page(pages, first_path, username, list_type, label, 1)
     clamped = _AP_SITE_PER_PAGE <= len(first) < count and _ap_pages_needed(count, len(first)) > MAX_LIST_PAGES
     paths = [first_path]
     later: list[list[dict]] = []
@@ -2620,7 +2703,7 @@ def _ap_read_saved_list(
             missing.append(_ap_page_to_save(username, list_type, label, page))
         else:
             paths.append(path)
-            later.append(_ap_read_saved_page(pages, path, list_type, label))
+            later.append(_ap_read_saved_page(pages, path, username, list_type, label, page))
     if missing:
         return None, missing, []
     entries = _ap_unique_entries([first, *later])
