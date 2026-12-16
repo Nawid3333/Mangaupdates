@@ -13,12 +13,15 @@ import unicodedata
 from collections.abc import Callable
 from datetime import datetime, timedelta
 from typing import Any, NamedTuple, Protocol
+from urllib.parse import urlencode, urlsplit
 
 import httpx
 import lxml.html as lh
+from lxml.etree import ParserError
 
 from config.config import (
     AP_EXPORTS_DIR,
+    AP_IMPORT_DIR,
     AP_USERNAME,
     API_BASE_URL,
     EXPORTS_DIR,
@@ -1761,6 +1764,7 @@ def show_menu() -> None:
     print("  2. Check related series not already in your lists")
     print("  3. Check Wish List for finished/cancelled series (ready to read)")
     print("  4. Scan my Anime-Planet lists (export + compare with last run)")
+    print("  5. Import my Anime-Planet lists from pages saved in the browser (export + compare)")
     print("  0. Exit\n")
 
 
@@ -1904,6 +1908,41 @@ AP_LIST_TYPES = {
     "anime/wontwatch": "Won't Watch",
 }
 
+# Titles of the pages bot protection shows instead of the site: Cloudflare's
+# "Just a moment...", its older "Attention Required!", and the like.
+_BOT_CHECK_TITLE_RE = re.compile(
+    r"<title>\s*(just a moment|attention required|checking your browser|ddos-guard)",
+    re.IGNORECASE,
+)
+
+
+def _is_bot_check_page(page_html: str) -> bool:
+    """Whether a page is a bot check rather than the site's own page.
+
+    Only the start is searched: the title sits in the page's head, and a long
+    list page need not be scanned to the end for it.
+    """
+    return bool(_BOT_CHECK_TITLE_RE.search(page_html[:20000]))
+
+
+def _is_bot_check(resp: httpx.Response) -> bool:
+    """Whether a response is a bot check: Cloudflare's own header, or the page's title."""
+    return resp.headers.get("cf-mitigated", "").lower() == "challenge" or _is_bot_check_page(resp.text)
+
+
+def _ap_raise_for_status(resp: httpx.Response) -> None:
+    """raise_for_status, which also refuses a bot check that answered 200.
+
+    Cloudflare usually answers with 403, but a check page sent with 200 would
+    parse as a profile without lists or a list without titles -- reported as
+    "nothing to export" or "incomplete list", when neither is what happened.
+    """
+    if _is_bot_check(resp):
+        raise httpx.HTTPStatusError(
+            f"Anime-Planet showed a bot check (HTTP {resp.status_code})", request=resp.request, response=resp
+        )
+    resp.raise_for_status()
+
 
 class _AnimePlanetClient:
     """Minimal httpx wrapper for anonymous Anime-Planet requests."""
@@ -2000,8 +2039,10 @@ def _ap_parse_profile_list_counts(page_html: str) -> list[tuple[str, str, str, i
             ) from None
         if count < 0:
             raise _ap_profile_error(position, f"({href}) has a negative item count ({count})")
-        # Map the URL tail back to the canonical list type key.
-        key = href.lstrip("/")
+        # Map the URL tail back to the canonical list type key. Only the path
+        # counts: a page saved from a browser (option 5) can carry absolute
+        # links, and those used to come out as an unknown list.
+        key = urlsplit(href).path.lstrip("/")
         if key.startswith("users/"):
             key = key.split("/", 2)[-1]
         if key not in AP_LIST_TYPES:
@@ -2078,17 +2119,29 @@ _AP_PER_PAGE = 560
 _AP_SITE_PER_PAGE = 35
 
 
-def _ap_fetch_list_page(
-    ap_client: _AnimePlanetClient, username: str, list_type: str, page: int, per_page: int
-) -> list[dict]:
-    """Fetch a single page of an Anime-Planet list."""
+def _ap_list_params(page: int, per_page: int) -> dict[str, int]:
+    """The query of one list page: page 1 and the site's own page size stay off it."""
     params = {}
     if page > 1:
         params["page"] = page
     if per_page != _AP_SITE_PER_PAGE:
         params["per_page"] = per_page
-    resp = ap_client.get(_ap_list_path(username, list_type), params=params)
-    resp.raise_for_status()
+    return params
+
+
+def _ap_list_url(username: str, list_type: str, page: int = 1) -> str:
+    """The address option 4 reads for one page of a list, to open in a browser."""
+    params = _ap_list_params(page, _AP_PER_PAGE)
+    query = f"?{urlencode(params)}" if params else ""
+    return f"{AP_BASE_URL}{_ap_list_path(username, list_type)}{query}"
+
+
+def _ap_fetch_list_page(
+    ap_client: _AnimePlanetClient, username: str, list_type: str, page: int, per_page: int
+) -> list[dict]:
+    """Fetch a single page of an Anime-Planet list."""
+    resp = ap_client.get(_ap_list_path(username, list_type), params=_ap_list_params(page, per_page))
+    _ap_raise_for_status(resp)
     return _ap_parse_list_entries(resp.text)
 
 
@@ -2096,6 +2149,25 @@ def _ap_pages_needed(count: int, per_page: int) -> int:
     if count <= 0:
         return 0
     return max(1, (count + per_page - 1) // per_page)
+
+
+def _ap_pages_for(first_page_size: int, count: int) -> int:
+    """How many pages a list of `count` spans, judged from page 1's length.
+
+    Page 1's length is the page size the site actually serves. The page count
+    used to be worked out from the 560 that was asked for, so a site serving
+    fewer per page left every entry past page 1's worth out of the export --
+    with only a warning, while the short list was saved as complete and the
+    next diff reported the rest removed.
+
+    A page 1 shorter than the site's own default page while the list holds
+    more cannot be a page-size cap -- the page is broken (a bot-check or
+    private-list page, or cards that no longer parse) -- so it counts as the
+    only page, and the list's total check stops the run.
+    """
+    if _AP_SITE_PER_PAGE <= first_page_size < count:
+        return min(MAX_LIST_PAGES, _ap_pages_needed(count, first_page_size))
+    return 1
 
 
 def _ap_unique_entries(pages: list[list[dict]]) -> list[dict]:
@@ -2125,25 +2197,16 @@ def _ap_fetch_all_list_entries(
     """Fetch every page of an Anime-Planet list and return the entries.
 
     Page 1 is fetched alone, because its length is the page size the site
-    actually serves. The page count used to be worked out from the 560 that
-    was asked for, so a site serving fewer per page left every entry past
-    page 1's worth out of the export -- with only a warning, while the short
-    list was saved as complete and the next diff reported the rest removed.
-
-    A page 1 shorter than the site's own default page while the list holds
-    more cannot be a page-size cap -- the page is broken (a bot-check or
-    private-list page, or cards that no longer parse) -- so nothing more is
-    fetched. Either way, a list still short of the profile's count raises
-    through _verify_page_total, the same rule MangaUpdates lists follow.
+    actually serves (see _ap_pages_for). A list still short of the profile's
+    count raises through _verify_page_total, the same rule MangaUpdates lists
+    follow.
     """
     if count <= 0:
         return []
     first = _ap_fetch_list_page(ap_client, username, list_type, 1, _AP_PER_PAGE)
-    page_size = len(first)
-    pages = 1
+    pages = _ap_pages_for(len(first), count)
     later: list[list[dict]] = []
-    if _AP_SITE_PER_PAGE <= page_size < count:
-        pages = min(MAX_LIST_PAGES, _ap_pages_needed(count, page_size))
+    if pages > 1:
         jobs = list(range(2, pages + 1))
         with _page_pool(len(jobs)) as pool:
             # pool.map keeps page order, the way export_list assembles
@@ -2159,6 +2222,55 @@ def _ap_fetch_all_list_entries(
     return entries
 
 
+def _ap_has_lists(list_infos: list[tuple[str, str, str, int]], username: str) -> bool:
+    """Whether the profile counts anything to export, said in the log either way.
+
+    Every list empty is treated as nothing to export, as it was before empty
+    lists were kept: a profile page reading all zeros is far more likely a
+    page that did not show the counts than an account emptied overnight, and
+    saving it would report every title as removed.
+
+    _ap_parse_profile_list_counts walks the profile's statList in document
+    order, so the summary reads top-to-bottom in the order the site itself
+    shows the lists -- the same "Found N list(s): titles" shape as fetch_lists
+    for MangaUpdates lists.
+    """
+    labels = [label for _key, _href, label, count in list_infos if count]
+    if not labels:
+        log.warning("No non-empty Anime-Planet lists found for '%s'", username)
+        return False
+    log.info("Found %d non-empty list(s): %s", len(labels), ", ".join(labels))
+    return True
+
+
+def _ap_export_key(label: str, list_type: str, used_labels: set[str]) -> str:
+    """The key a list is exported under: its label, numbered if another list has it.
+
+    Keying `exports` by label alone would let a second list silently
+    overwrite the first one's data if two distinct list_types (e.g. a manga
+    and an anime list) ever produce the same label -- exactly what
+    "Stalled"/"Dropped" used to do before AP_LIST_TYPES gave the manga and
+    anime versions distinct names. Guarded the same way export_all_lists
+    guards MangaUpdates' own duplicate-title case, in case a future site
+    change (or an unrecognised-URL derived label) reintroduces a collision
+    another way.
+    """
+    key = label
+    counter = 2
+    while key in used_labels:
+        key = f"{label} ({counter})"
+        counter += 1
+    if key != label:
+        log.warning(
+            "Duplicate Anime-Planet list label '%s' (list_type=%s) – storing under '%s' to avoid data loss",
+            label,
+            list_type,
+            key,
+        )
+    used_labels.add(key)
+    return key
+
+
 def _ap_export_all_lists(ap_client: _AnimePlanetClient, username: str) -> dict[str, list[dict]]:
     """Export every Anime-Planet list the user's profile counts, empty ones included."""
     log.info("Fetching Anime-Planet profile for '%s'...", username)
@@ -2167,52 +2279,16 @@ def _ap_export_all_lists(ap_client: _AnimePlanetClient, username: str) -> dict[s
         # Said plainly: this used to surface as "Could not reach Anime-Planet",
         # which sent the user looking at their connection, not at a typo.
         raise ValueError(f"Anime-Planet has no user named '{username}' — check AP_USERNAME in your .env")
-    profile_resp.raise_for_status()
+    _ap_raise_for_status(profile_resp)
     list_infos = _ap_parse_profile_list_counts(profile_resp.text)
-    # Every list empty is treated as nothing to export, as it was before empty
-    # lists were kept: a profile page reading all zeros is far more likely a
-    # page that did not show the counts than an account emptied overnight,
-    # and saving it would report every title as removed.
-    if not any(count for _key, _href, _label, count in list_infos):
-        log.warning("No non-empty Anime-Planet lists found for '%s'", username)
+    if not _ap_has_lists(list_infos, username):
         return {}
-
-    # _ap_parse_profile_list_counts walks the profile's statList in document
-    # order, so this summary reads top-to-bottom in the order the site itself
-    # shows the lists -- the same "Found N list(s): titles" shape as
-    # fetch_lists for MangaUpdates lists.
-    log.info(
-        "Found %d non-empty list(s): %s",
-        sum(1 for _key, _href, _label, count in list_infos if count),
-        ", ".join(label for _key, _href, label, count in list_infos if count),
-    )
 
     log.info("Exporting lists...")
     exports: dict[str, list[dict]] = {}
     used_labels: set[str] = set()
     for list_type, _href, label, count in list_infos:
-        # Keying `exports` by label alone would let a second list silently
-        # overwrite the first one's data if two distinct list_types (e.g. a
-        # manga and an anime list) ever produce the same label -- exactly
-        # what "Stalled"/"Dropped" used to do before AP_LIST_TYPES gave the
-        # manga and anime versions distinct names. Guarded the same way
-        # export_all_lists guards MangaUpdates' own duplicate-title case, in
-        # case a future site change (or an unrecognised-URL derived label)
-        # reintroduces a collision another way.
-        key = label
-        counter = 2
-        while key in used_labels:
-            key = f"{label} ({counter})"
-            counter += 1
-        if key != label:
-            log.warning(
-                "Duplicate Anime-Planet list label '%s' (list_type=%s) – storing under '%s' to avoid data loss",
-                label,
-                list_type,
-                key,
-            )
-        used_labels.add(key)
-
+        key = _ap_export_key(label, list_type, used_labels)
         # A shortfall raises inside, and the whole run stops before anything
         # is saved -- the previous export stays the one the next run compares
         # against. An empty list costs no request and is kept as [].
@@ -2222,30 +2298,13 @@ def _ap_export_all_lists(ap_client: _AnimePlanetClient, username: str) -> dict[s
     return exports
 
 
-def run_anime_planet_scan(client: _ClientLike) -> None:
-    """Option 4: export Anime-Planet lists and diff against previous run."""
-    if not AP_USERNAME:
-        log.error("AP_USERNAME is not set in .env — configure it to use Option 4")
-        return
+def _ap_save_and_compare(exports: dict[str, list[dict]], start_time: float) -> None:
+    """Save an Anime-Planet export, diff it against the last one, and sum it up.
 
-    start_time = time.time()
-    ap_client = _AnimePlanetClient()
-    try:
-        exports = _ap_export_all_lists(ap_client, AP_USERNAME)
-    except httpx.HTTPStatusError as exc:
-        # The site answered, so "could not reach" would point the wrong way.
-        log.error("Anime-Planet answered HTTP %d for %s", exc.response.status_code, exc.request.url)
-        return
-    except httpx.HTTPError as exc:
-        log.error("Could not reach Anime-Planet: %s", exc)
-        return
-    finally:
-        ap_client.close()
-
-    if not exports:
-        log.warning("No Anime-Planet lists to export")
-        return
-
+    Options 4 and 5 both end here, into the same export tree: an export made
+    from saved pages is compared with the last one read from the site, and
+    the other way round.
+    """
     log.info("Saving exports...")
     folder = save_exports(exports, AP_EXPORTS_DIR)
     log.info("Exports saved to: %s", folder)
@@ -2267,6 +2326,427 @@ def run_anime_planet_scan(client: _ClientLike) -> None:
         ]
     ):
         log.info(line)
+
+
+def _log_ap_bot_check(status_code: int) -> None:
+    """Say that Anime-Planet is behind a bot check, and what still works."""
+    log.error("Anime-Planet is showing a bot check (HTTP %d) instead of your lists.", status_code)
+    log.info("  This tool cannot pass that check. Nothing was saved, and your last export is unchanged.")
+    log.info("  Your browser can pass it: save your Anime-Planet pages there, then choose option 5,")
+    log.info("  which exports your lists from those pages and tells you which pages to save.")
+
+
+def run_anime_planet_scan(client: _ClientLike) -> None:
+    """Option 4: export Anime-Planet lists and diff against previous run."""
+    if not AP_USERNAME:
+        log.error("AP_USERNAME is not set in .env — configure it to use Option 4")
+        return
+
+    start_time = time.time()
+    ap_client = _AnimePlanetClient()
+    try:
+        exports = _ap_export_all_lists(ap_client, AP_USERNAME)
+    except httpx.HTTPStatusError as exc:
+        # The site answered, so "could not reach" would point the wrong way.
+        if _is_bot_check(exc.response):
+            _log_ap_bot_check(exc.response.status_code)
+        else:
+            log.error("Anime-Planet answered HTTP %d for %s", exc.response.status_code, exc.request.url)
+        return
+    except httpx.HTTPError as exc:
+        log.error("Could not reach Anime-Planet: %s", exc)
+        return
+    finally:
+        ap_client.close()
+
+    if not exports:
+        log.warning("No Anime-Planet lists to export")
+        return
+
+    _ap_save_and_compare(exports, start_time)
+
+
+# ==================== Anime-Planet: pages saved in a browser ====================
+# Option 5. Since 2026-12-01 Anime-Planet answers this tool with a Cloudflare
+# bot check (HTTP 403) -- on the public profile too, so there is no login to
+# leave out -- and getting past that check is not something this tool does.
+# A browser passes it: the pages are saved there, and read from disk here by
+# the same parsers and the same completeness checks as option 4.
+#
+# Each page is saved under a file name given here (manga-read.html, ...). A
+# saved page does not reliably say which address it came from -- browsers
+# differ, and "HTML only" keeps the page and nothing else -- and guessing the
+# list from its titles would let a page saved for the wrong list feed that
+# list's export.
+
+_AP_SAVED_SUFFIXES = (".html", ".htm")
+_AP_PROFILE_NAME = "profile"
+_XML_DECLARATION_RE = re.compile(r"\A\s*<\?xml[^>]*\?>")
+
+
+class _ApPageToSave(NamedTuple):
+    what: str  # e.g. "Read" or "Read, page 2"
+    name: str  # file name without its suffix
+    url: str
+
+
+def _ap_saved_name(list_type: str, page: int = 1) -> str:
+    """The file name, without suffix, one page of a list is saved under.
+
+    "manga/read" gives manga-read, and page 2 of it manga-read-page2. Only
+    letters, digits and dashes: list_type comes from a page, and must never
+    reach outside the import folder.
+    """
+    stem = re.sub(r"[^a-z0-9]+", "-", list_type.lower()).strip("-") or "list"
+    return stem if page == 1 else f"{stem}-page{page}"
+
+
+def _ap_page_to_save(username: str, list_type: str, label: str, page: int) -> _ApPageToSave:
+    what = label if page == 1 else f"{label}, page {page}"
+    return _ApPageToSave(what, _ap_saved_name(list_type, page), _ap_list_url(username, list_type, page))
+
+
+def _ap_saved_at(path: str) -> str:
+    """When a page was saved, as its file's modification time says."""
+    return datetime.fromtimestamp(os.path.getmtime(path)).strftime("%d.%m.%Y %H:%M")
+
+
+def _ap_entry_kind(entry: dict) -> str:
+    """Whether an entry is "anime" or "manga", read off its id (see _AP_ANIME_ID_OFFSET)."""
+    series = _extract_series(entry) or {}
+    return "anime" if series.get("id", 0) >= _AP_ANIME_ID_OFFSET else "manga"
+
+
+def _ap_not_a_page(name: str) -> ValueError:
+    """A saved file lxml finds no document in -- empty, or nothing but comments."""
+    return ValueError(f'{name} holds no web page. Save it again, choosing "Webpage, HTML only".')
+
+
+def _ap_profile_owner(href: str) -> str | None:
+    """The user a profile list link belongs to: /users/<name>/manga/read gives <name>."""
+    parts = urlsplit(href).path.strip("/").split("/")
+    return parts[1] if len(parts) > 2 and parts[0] == "users" else None
+
+
+class _ApSavedPages:
+    """The pages saved into the import folder, found by name in any letter case."""
+
+    def __init__(self, folder: str) -> None:
+        self.folder = folder
+        self.read_paths: list[str] = []
+        self._read_as: dict[str, tuple[int, int]] = {}
+        self._by_name: dict[str, list[str]] = {}
+        for entry in sorted(os.listdir(folder)):
+            path = os.path.join(folder, entry)
+            stem, suffix = os.path.splitext(entry)
+            if suffix.lower() in _AP_SAVED_SUFFIXES and os.path.isfile(path):
+                self._by_name.setdefault(stem.lower(), []).append(path)
+
+    def find(self, name: str) -> str | None:
+        """The saved page called `name` (.html or .htm), or None if there is none.
+
+        Two of them -- manga-read.html next to manga-read.htm, or two letter
+        cases on a case-sensitive disk -- stop the import: either could be the
+        older copy, and picking one would be a guess.
+        """
+        paths = self._by_name.get(name.lower(), [])
+        if len(paths) > 1:
+            names = ", ".join(f"{os.path.basename(path)} (saved {_ap_saved_at(path)})" for path in paths)
+            raise ValueError(
+                f"{len(paths)} saved pages in {self.folder} are named {name}: {names}. "
+                "Delete all but the newest one, then choose option 5 again."
+            )
+        return paths[0] if paths else None
+
+    def read(self, path: str) -> str:
+        try:
+            with open(path, encoding="utf-8-sig") as handle:
+                text = handle.read()
+                stat = os.fstat(handle.fileno())
+        except UnicodeDecodeError:
+            raise ValueError(
+                f'{os.path.basename(path)} is not UTF-8 text. Save the page again, choosing "Webpage, HTML only".'
+            ) from None
+        self.read_paths.append(path)
+        self._read_as[path] = (stat.st_size, stat.st_mtime_ns)
+        # lxml refuses text that still declares its encoding, and a page saved
+        # as XHTML can start with one; the text is already decoded.
+        return _XML_DECLARATION_RE.sub("", text, count=1)
+
+    def unchanged(self, path: str) -> bool:
+        """Whether `path` is still the file read: same size, same modification time."""
+        try:
+            stat = os.stat(path)
+        except OSError:
+            return False
+        return self._read_as.get(path) == (stat.st_size, stat.st_mtime_ns)
+
+    def unread(self) -> list[str]:
+        """The saved pages in the folder this import did not read, by file name."""
+        read = set(self.read_paths)
+        return [os.path.basename(path) for paths in self._by_name.values() for path in paths if path not in read]
+
+
+def _ap_show_pages_to_save(folder: str, pages: list[_ApPageToSave], then: str = "Then choose option 5 again.") -> None:
+    """Say which pages to save in the browser, from where, and under which name."""
+    log.warning("Save %d Anime-Planet page(s) from your browser into this folder:", len(pages))
+    log.info("  %s", folder)
+    log.info("  For each one: open the address, wait until the page shows, press Ctrl+S (Cmd+S on a Mac),")
+    log.info('  choose "Webpage, HTML only" and save it under the file name given here.')
+    width = max(len(page.what) for page in pages)
+    for page in pages:
+        log.info("")
+        log.info("  %s  %s.html", page.what.ljust(width), page.name)
+        log.info("  %s  %s", " " * width, page.url)
+    log.info("")
+    log.info("%s", then)
+
+
+def _ap_read_saved_profile(pages: _ApSavedPages, username: str) -> list[tuple[str, str, str, int]] | None:
+    """The saved profile's list counts, or None after saying how to save it."""
+    url = AP_BASE_URL + _ap_user_profile_path(username)
+    path = pages.find(_AP_PROFILE_NAME)
+    if path is None:
+        _ap_show_pages_to_save(
+            pages.folder,
+            [_ApPageToSave("Your profile", _AP_PROFILE_NAME, url)],
+            then="Then choose option 5 again: it reads the profile and tells you which of your lists to save.",
+        )
+        return None
+    name = os.path.basename(path)
+    page_html = pages.read(path)
+    if _is_bot_check_page(page_html):
+        raise ValueError(
+            f"{name} is the bot check page, not your profile. Open {url} again, "
+            "wait until it shows your lists, then save it."
+        )
+    try:
+        list_infos = _ap_parse_profile_list_counts(page_html)
+    except ParserError:
+        raise _ap_not_a_page(name) from None
+    if not list_infos:
+        raise ValueError(f"{name} shows no list counts. Save your profile page, {url}, as {_AP_PROFILE_NAME}.html.")
+    owners = {owner for _key, href, _label, _count in list_infos if (owner := _ap_profile_owner(href))}
+    strangers = sorted(owner for owner in owners if owner.lower() != username.lower())
+    if strangers:
+        raise ValueError(
+            f"{name} is the profile of {', '.join(strangers)}, not of {username} (AP_USERNAME in your .env). "
+            f"Save {url} as {_AP_PROFILE_NAME}.html."
+        )
+    log.info("Read %s, saved %s", name, _ap_saved_at(path))
+    return list_infos
+
+
+def _ap_read_saved_page(pages: _ApSavedPages, path: str, list_type: str, label: str) -> list[dict]:
+    """The entries of one saved list page, refusing a page that is not that list's."""
+    name = os.path.basename(path)
+    page_html = pages.read(path)
+    if _is_bot_check_page(page_html):
+        raise ValueError(
+            f"{name} is the bot check page, not your {label} list. Open the list again, "
+            "wait until it shows, then save it."
+        )
+    try:
+        entries = _ap_parse_list_entries(page_html)
+    except ParserError:
+        raise _ap_not_a_page(name) from None
+    kind = list_type.split("/", 1)[0]
+    if kind in ("manga", "anime"):
+        stray = next((entry for entry in entries if _ap_entry_kind(entry) != kind), None)
+        if stray is not None:
+            raise ValueError(
+                f"{name} holds {_ap_entry_kind(stray)} titles, but it should be your {label} list ({kind}). "
+                "Was it saved under the wrong name?"
+            )
+    return entries
+
+
+def _ap_verify_saved_total(entries: list[dict], count: int, label: str, paths: list[str], clamped: bool) -> None:
+    """Refuse saved pages that do not add up to the count on the saved profile.
+
+    Fewer is the shortfall option 4 refuses too: saved as complete, the next
+    run would report the missing titles as removed. More means the profile
+    and the list were saved at different times -- the titles that left the
+    list since would be exported as still on it.
+    """
+    if len(entries) == count:
+        return
+    names = ", ".join(os.path.basename(path) for path in paths)
+    if len(entries) > count:
+        raise ValueError(
+            f"The saved pages of '{label}' ({names}) hold {len(entries)} titles, more than the {count} "
+            "your saved profile counts: they were saved at different times. Save both again."
+        )
+    if clamped:
+        # As in option 4: the pages past MAX_LIST_PAGES were knowingly left
+        # out, so the shortfall is expected. Only then.
+        log.warning("  %s: hit page limit (%d) – list may be incomplete", label, MAX_LIST_PAGES)
+        return
+    raise ValueError(
+        f"The saved pages of '{label}' ({names}) hold {len(entries)} of the {count} titles your saved "
+        "profile counts, and a short list would make the next run report the missing titles as removed. "
+        "Save the list again once it shows in full. If titles left it after the profile was saved, "
+        "save the profile again too."
+    )
+
+
+def _ap_read_saved_list(
+    pages: _ApSavedPages, username: str, list_type: str, label: str, count: int
+) -> tuple[list[dict] | None, list[_ApPageToSave], list[str]]:
+    """Read every saved page of one list.
+
+    Returns (entries, [], paths read), or (None, pages still to save, []).
+    """
+    first_path = pages.find(_ap_saved_name(list_type))
+    if first_path is None:
+        # Page 1's length tells how many titles the site puts on a page.
+        # Until it is saved, take the per_page in the address as honoured, so
+        # a long list asks for all its pages in one go.
+        needed = range(1, min(MAX_LIST_PAGES, _ap_pages_needed(count, _AP_PER_PAGE)) + 1)
+        missing = [
+            _ap_page_to_save(username, list_type, label, page)
+            for page in needed
+            if pages.find(_ap_saved_name(list_type, page)) is None
+        ]
+        return None, missing, []
+    first = _ap_read_saved_page(pages, first_path, list_type, label)
+    clamped = _AP_SITE_PER_PAGE <= len(first) < count and _ap_pages_needed(count, len(first)) > MAX_LIST_PAGES
+    paths = [first_path]
+    later: list[list[dict]] = []
+    missing: list[_ApPageToSave] = []
+    for page in range(2, _ap_pages_for(len(first), count) + 1):
+        path = pages.find(_ap_saved_name(list_type, page))
+        if path is None:
+            missing.append(_ap_page_to_save(username, list_type, label, page))
+        else:
+            paths.append(path)
+            later.append(_ap_read_saved_page(pages, path, list_type, label))
+    if missing:
+        return None, missing, []
+    entries = _ap_unique_entries([first, *later])
+    _ap_verify_saved_total(entries, count, label, paths, clamped)
+    return entries, [], paths
+
+
+def _ap_import_saved_lists(pages: _ApSavedPages, username: str) -> dict[str, list[dict]] | None:
+    """Export every list the saved profile counts, from the saved list pages.
+
+    Returns None when pages are still to be saved, after saying which; every
+    missing page is named at once, so they can all be saved in one go.
+    """
+    list_infos = _ap_read_saved_profile(pages, username)
+    if list_infos is None:
+        return None
+    if not _ap_has_lists(list_infos, username):
+        return {}
+
+    exports: dict[str, list[dict]] = {}
+    read_lines: list[str] = []
+    used_labels: set[str] = set()
+    to_save: list[_ApPageToSave] = []
+    for list_type, _href, label, count in list_infos:
+        key = _ap_export_key(label, list_type, used_labels)
+        if count <= 0:
+            # An empty list has no page to save, and is kept as [] -- the
+            # same as option 4, so a list emptied since reads as a move.
+            exports[key] = []
+            read_lines.append(f"  {label}: 0 item(s)")
+            continue
+        entries, missing, paths = _ap_read_saved_list(pages, username, list_type, label, count)
+        to_save.extend(missing)
+        if entries is not None:
+            exports[key] = entries
+            sources = ", ".join(f"{os.path.basename(path)} saved {_ap_saved_at(path)}" for path in paths)
+            read_lines.append(f"  {label}: {len(entries)} item(s) ({sources})")
+    if to_save:
+        _ap_show_pages_to_save(pages.folder, to_save)
+        return None
+    log.info("Exporting lists...")
+    for line in read_lines:
+        log.info("%s", line)
+    return exports
+
+
+def _ap_offer_to_delete(pages: _ApSavedPages) -> None:
+    """Offer to delete the pages just exported, so a later import cannot reuse them.
+
+    Kept unless the answer is y: an old page left in the folder is shown with
+    its date the next time, and the count checks refuse most stale mixes.
+    """
+    unread = pages.unread()
+    if unread:
+        log.info("Not needed for this export, so not read: %s", ", ".join(unread))
+    question = (
+        f"Delete the {len(pages.read_paths)} saved page(s) just exported, so a later import cannot reuse them? (y/n): "
+    )
+    try:
+        delete = term.confirm(question)
+    except KeyboardInterrupt:
+        # The export is already saved; Ctrl+C here only declines. Passed on,
+        # the menu would say partly written data had been discarded.
+        print()
+        delete = False
+    if not delete:
+        log.info("Kept the saved pages in %s", pages.folder)
+        return
+    kept = 0
+    for path in pages.read_paths:
+        # The answer covers the pages just exported. A file the browser has
+        # replaced since -- a newer save under the same name -- is not one.
+        if not pages.unchanged(path):
+            log.warning("Kept %s: it changed after it was read", os.path.basename(path))
+            kept += 1
+            continue
+        try:
+            os.remove(path)
+        except OSError as exc:
+            log.warning("Could not delete %s: %s", path, exc)
+            kept += 1
+    deleted = len(pages.read_paths) - kept
+    if kept:
+        log.warning("Deleted %d of the %d saved page(s); the rest are named above.", deleted, len(pages.read_paths))
+    else:
+        log.info("Deleted the %d saved page(s).", deleted)
+    # "Webpage, Complete" also saves a folder of pictures and styles next to
+    # the page. Nothing here says which save it came from, and the question
+    # was about pages, so it is left where it is -- by name.
+    folders = [
+        os.path.basename(folder)
+        for path in pages.read_paths
+        if os.path.isdir(folder := os.path.splitext(path)[0] + "_files")
+    ]
+    if folders:
+        log.info("Left alone: %s. Delete them yourself if you no longer need them.", ", ".join(folders))
+
+
+def run_anime_planet_import(client: _ClientLike) -> None:
+    """Option 5: export Anime-Planet lists from pages saved in a browser, and diff."""
+    if not AP_USERNAME:
+        log.error("AP_USERNAME is not set in .env — configure it to use Option 5")
+        return
+
+    start_time = time.time()
+    os.makedirs(AP_IMPORT_DIR, exist_ok=True)
+    log.info("Reading Anime-Planet pages saved in %s", AP_IMPORT_DIR)
+    try:
+        pages = _ApSavedPages(AP_IMPORT_DIR)
+        exports = _ap_import_saved_lists(pages, AP_USERNAME)
+    except (ValueError, OSError) as exc:
+        # Every refusal here is about the saved pages and says what to do
+        # about it. Through the menu's handler it came with a traceback on
+        # screen and the message twice; the log file still gets the trace.
+        log.error("%s", exc)
+        log.info("  Nothing was saved, and your last export is unchanged.")
+        log.debug("Option 5 stopped", exc_info=True)
+        return
+    if exports is None:
+        return
+    if not exports:
+        log.warning("No Anime-Planet lists to export")
+        return
+
+    _ap_save_and_compare(exports, start_time)
+    _ap_offer_to_delete(pages)
 
 
 def _session_rejected(exc: BaseException) -> bool:
@@ -2320,6 +2800,7 @@ def main():
             "2": run_related_check,
             "3": run_finished_check,
             "4": run_anime_planet_scan,
+            "5": run_anime_planet_import,
         }
         try:
             while True:
@@ -2329,10 +2810,10 @@ def main():
                     # asked again. A closed stdin, or a run of unusable
                     # answers, gives "0" -- the choice that changes nothing.
                     choice = term.ask(
-                        "Enter your choice (0-4): ",
+                        "Enter your choice (0-5): ",
                         ("0", *actions),
                         safe="0",
-                        hint="type a number between 0 and 4",
+                        hint="type a number between 0 and 5",
                     )
                 except KeyboardInterrupt:
                     # Ctrl+C at the prompt is a way of saying "done", not a

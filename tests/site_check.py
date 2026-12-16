@@ -31,7 +31,6 @@ from __future__ import annotations
 
 import argparse
 import logging
-import re
 import sys
 import traceback
 from dataclasses import dataclass
@@ -51,12 +50,6 @@ _MARK = {PASS: "✅ pass", FAIL: "❌ fail", UNREACHABLE: "⚠️ unreachable", 
 # A long-running series to look up. Any search hit will do; only the fields
 # of the series it leads to are checked.
 PROBE_SEARCH = "Berserk"
-
-# Titles of the interstitial pages bot protection serves instead of the site.
-_CHALLENGE_TITLE_RE = re.compile(
-    r"<title>\s*(just a moment|attention required|checking your browser|ddos-guard)",
-    re.IGNORECASE,
-)
 
 
 @dataclass
@@ -83,9 +76,7 @@ def silence_console_log() -> None:
 
 def unreachable_reason(resp: httpx.Response) -> str | None:
     """Why a response says nothing about the site, or None if it does."""
-    challenged = resp.headers.get("cf-mitigated", "").lower() == "challenge" or bool(
-        _CHALLENGE_TITLE_RE.search(resp.text[:20000])
-    )
+    challenged = main._is_bot_check(resp)
     if resp.status_code in (403, 407, 429) or resp.status_code >= 500:
         return f"HTTP {resp.status_code}" + (" (bot check)" if challenged else "")
     if challenged:
