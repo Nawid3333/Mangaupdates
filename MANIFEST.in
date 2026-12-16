@@ -13,6 +13,7 @@ recursive-include tests *.py
 include .env.example
 
 prune exports
+prune imports
 
 # Never ship. data/ and logs/ are local state; the fixtures are multi-megabyte
 # captures of the live site, kept out of git for the same reason they are kept

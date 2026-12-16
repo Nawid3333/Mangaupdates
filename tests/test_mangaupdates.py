@@ -1457,7 +1457,7 @@ class TestMenuPrompt(unittest.TestCase):
             mu.main()
         self.assertEqual(ran, [])
         bye.assert_called_once()
-        self.assertIn("type a number between 0 and 4", out.getvalue())
+        self.assertIn("type a number between 0 and 5", out.getvalue())
 
 
 # ==================== export folder handling ====================
@@ -1482,12 +1482,19 @@ class _MenuApi:
 
 
 class _LogCapture:
-    """Collect everything the module logger emits during a block."""
+    """Collect everything the module logger emits during a block.
+
+    `level` INFO collects what the console shows; the default, DEBUG, also
+    what only the log file gets.
+    """
+
+    def __init__(self, level: int = logging.DEBUG) -> None:
+        self.level = level
 
     def __enter__(self):
         self.buf = io.StringIO()
         self.handler = logging.StreamHandler(self.buf)
-        self.handler.setLevel(logging.DEBUG)
+        self.handler.setLevel(self.level)
         mu.log.addHandler(self.handler)
         self._level = mu.log.level
         mu.log.setLevel(logging.DEBUG)
@@ -2158,16 +2165,16 @@ class TestAnimePlanetListEntryParsing(unittest.TestCase):
 class _FakeApApiResponse:
     """Stands in for httpx.Response with a .text body and status checking."""
 
-    def __init__(self, status_code: int, text: str) -> None:
+    def __init__(self, status_code: int, text: str, headers: dict[str, str] | None = None) -> None:
         self.status_code = status_code
         self.text = text
+        self.headers = httpx.Headers(headers or {})
+        self.request = httpx.Request("GET", "https://www.anime-planet.com/")
 
     def raise_for_status(self):
         if self.status_code >= 400:
             raise httpx.HTTPStatusError(
-                f"error {self.status_code}",
-                request=httpx.Request("GET", "https://www.anime-planet.com/"),
-                response=httpx.Response(self.status_code),
+                f"error {self.status_code}", request=self.request, response=cast(httpx.Response, self)
             )
         return self
 
@@ -2580,6 +2587,450 @@ class TestAnimePlanetPagesNeeded(unittest.TestCase):
 
     def test_a_non_positive_count_needs_no_pages(self):
         self.assertEqual(mu._ap_pages_needed(-1, 560), 0)
+
+
+# ==================== Anime-Planet bot check ====================
+_BOT_CHECK_PAGE = "<html><head><title>Just a moment...</title></head><body>Checking</body></html>"
+
+
+class TestBotCheckDetection(unittest.TestCase):
+    def test_cloudflares_header_marks_a_bot_check(self):
+        resp = httpx.Response(403, headers={"cf-mitigated": "challenge"}, text="")
+        self.assertTrue(mu._is_bot_check(resp))
+
+    def test_a_bot_check_title_marks_one_in_any_letter_case(self):
+        for title in ("Just a moment...", "ATTENTION REQUIRED! | Cloudflare", "checking your browser"):
+            with self.subTest(title):
+                self.assertTrue(mu._is_bot_check(httpx.Response(200, text=f"<title>{title}</title>")))
+
+    def test_a_plain_refusal_or_a_real_page_is_not_a_bot_check(self):
+        self.assertFalse(mu._is_bot_check(httpx.Response(403, text="Forbidden")))
+        self.assertFalse(mu._is_bot_check(httpx.Response(200, text=AP_PROFILE_HTML)))
+
+    def test_a_bot_check_answered_with_200_still_raises(self):
+        """A check page sent with 200 would parse as a profile without lists
+        or a list without titles: "nothing to export", when it was blocked."""
+        resp = httpx.Response(200, text=_BOT_CHECK_PAGE, request=httpx.Request("GET", "https://x/"))
+        with self.assertRaises(httpx.HTTPStatusError) as caught:
+            mu._ap_raise_for_status(resp)
+        self.assertIn("bot check", str(caught.exception))
+
+
+class TestAnimePlanetScanBotCheck(TempExportsCase):
+    """Since 2026-12-01 option 4 only said "Anime-Planet answered HTTP 403"."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.ap_dir = os.path.join(self.dir.name, "anime-planet")
+        for name, value in (("AP_EXPORTS_DIR", self.ap_dir), ("AP_USERNAME", "u")):
+            patcher = patch.object(mu, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def _scan(self, answer):
+        """Run option 4 against a site that answers each request with answer(path)."""
+
+        class Site(_ApFakeClient):
+            def get(self, path, params=None):  # noqa: ARG002
+                return answer(path)
+
+        with patch.object(mu, "_AnimePlanetClient", lambda: Site({})), _LogCapture() as cap:
+            mu.run_anime_planet_scan(_NO_MU_CLIENT)
+        return cap.text
+
+    def _assert_bot_check_said(self, text):
+        self.assertIn("bot check", text)
+        self.assertIn("option 5", text)
+        self.assertNotIn("answered HTTP", text)
+        self.assertFalse(os.path.isdir(self.ap_dir), "something was saved")
+
+    def test_a_403_bot_check_on_the_profile_points_to_option_5(self):
+        text = self._scan(lambda _path: _FakeApApiResponse(403, "", {"cf-mitigated": "challenge"}))
+        self._assert_bot_check_said(text)
+        self.assertIn("HTTP 403", text)
+
+    def test_a_bot_check_answered_with_200_is_not_called_an_empty_profile(self):
+        text = self._scan(lambda _path: _FakeApApiResponse(200, _BOT_CHECK_PAGE))
+        self._assert_bot_check_said(text)
+        self.assertNotIn("No non-empty", text)
+
+    def test_a_bot_check_on_a_list_page_is_named_too(self):
+        def site(path):
+            if path == "/users/u":
+                return _FakeApApiResponse(200, _ap_profile(manga_reading=1))
+            return _FakeApApiResponse(403, _BOT_CHECK_PAGE)
+
+        self._assert_bot_check_said(self._scan(site))
+
+
+# ==================== Anime-Planet helpers shared by options 4 and 5 ====================
+class TestAnimePlanetAddresses(unittest.TestCase):
+    def test_list_urls_carry_the_same_query_option_4_sends(self):
+        self.assertEqual(
+            mu._ap_list_url("u", "manga/read"), "https://www.anime-planet.com/users/u/manga/read?per_page=560"
+        )
+        self.assertEqual(
+            mu._ap_list_url("u", "manga/read", 3),
+            "https://www.anime-planet.com/users/u/manga/read?page=3&per_page=560",
+        )
+        self.assertEqual(mu._ap_list_params(3, mu._AP_PER_PAGE), {"page": 3, "per_page": 560})
+
+    def test_absolute_profile_links_map_to_the_same_list(self):
+        """A browser may save the profile with absolute links; they used to
+        come out as an unknown list named after the whole address."""
+        html = (
+            '<ul class="statList"><li class="status1">'
+            '<a href="https://www.anime-planet.com/users/u/manga/read?sort=title">'
+            '<span class="slCount">4</span></a></li></ul>'
+        )
+        [(key, _href, label, count)] = mu._ap_parse_profile_list_counts(html)
+        self.assertEqual((key, label, count), ("manga/read", "Read", 4))
+
+    def test_saved_names_are_plain_and_stay_inside_the_folder(self):
+        self.assertEqual(mu._ap_saved_name("manga/read"), "manga-read")
+        self.assertEqual(mu._ap_saved_name("anime/wanttowatch", 2), "anime-wanttowatch-page2")
+        self.assertEqual(mu._ap_saved_name("../../Windows/System32"), "windows-system32")
+        self.assertEqual(mu._ap_saved_name("///"), "list")
+
+    def test_the_profile_owner_is_read_from_its_links(self):
+        self.assertEqual(mu._ap_profile_owner("/users/Someone/manga/read"), "Someone")
+        self.assertEqual(mu._ap_profile_owner("https://www.anime-planet.com/users/x/anime/watched"), "x")
+        self.assertIsNone(mu._ap_profile_owner("/manga/read"))
+
+
+# ==================== option 5: Anime-Planet pages saved in a browser ====================
+class TestAnimePlanetImport(TempExportsCase):
+    """Option 5 end to end, against pages in a temp import folder."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.ap_dir = os.path.join(self.dir.name, "anime-planet")
+        self.import_dir = os.path.join(self.dir.name, "imports")
+        for name, value in (
+            ("AP_EXPORTS_DIR", self.ap_dir),
+            ("AP_IMPORT_DIR", self.import_dir),
+            ("AP_USERNAME", "u"),
+        ):
+            patcher = patch.object(mu, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def _save(self, name, html, encoding="utf-8"):
+        os.makedirs(self.import_dir, exist_ok=True)
+        with open(os.path.join(self.import_dir, name), "w", encoding=encoding) as f:
+            f.write(html)
+
+    def _import(self, answers=("n",), level=logging.DEBUG):
+        with patch("builtins.input", side_effect=list(answers)), _LogCapture(level) as cap:
+            mu.run_anime_planet_import(_NO_MU_CLIENT)
+        return mu._strip_ansi(cap.text)
+
+    def _refused(self):
+        """Run option 5 where it must refuse: one message on screen, nothing saved.
+
+        Through the menu's handler a refusal came with a traceback on screen;
+        it now goes to the log file only.
+        """
+        on_screen = self._import(level=logging.INFO)
+        self.assertIn("Nothing was saved", on_screen)
+        self.assertNotIn("Traceback", on_screen)
+        self.assertEqual(self._folders(), [])
+        return on_screen
+
+    def _folders(self):
+        if not os.path.isdir(self.ap_dir):
+            return []
+        return sorted(d for d in os.listdir(self.ap_dir) if mu._is_export_folder(d))
+
+    def _exported(self, label):
+        with open(os.path.join(self.ap_dir, self._folders()[-1], f"{label}.json"), encoding="utf-8") as f:
+            return mu.get_series_ids(json.load(f))
+
+    def test_an_empty_folder_says_where_to_save_the_profile(self):
+        text = self._import()
+
+        self.assertTrue(os.path.isdir(self.import_dir), "the folder to save into was not created")
+        self.assertIn(self.import_dir, text)
+        self.assertIn("profile.html", text)
+        self.assertIn("https://www.anime-planet.com/users/u", text)
+        self.assertEqual(self._folders(), [])
+
+    def test_every_missing_list_page_is_named_at_once_with_its_address(self):
+        self._save("profile.html", _ap_profile(manga_reading=2, manga_read=0, anime_watched=1))
+
+        text = self._import()
+
+        self.assertIn("manga-reading.html", text)
+        self.assertIn("https://www.anime-planet.com/users/u/manga/reading?per_page=560", text)
+        self.assertIn("anime-watched.html", text)
+        self.assertNotIn("manga-read.html", text, "an empty list has no page to save")
+        self.assertEqual(self._folders(), [])
+
+    def test_saved_pages_are_exported_like_option_4_and_kept_on_no(self):
+        self._save("profile.html", _ap_profile(manga_reading=2, manga_read=0, anime_watched=1))
+        self._save("manga-reading.html", _ap_page(_ap_card(1, "Alpha"), _ap_card(2, "Beta")))
+        self._save("Anime-Watched.HTM", _ap_page(_ap_card(7, "Gamma", "/anime/g", data_type="anime")))
+
+        text = self._import(answers=["n"])
+
+        self.assertEqual(self._exported("Reading"), {1: "Alpha", 2: "Beta"})
+        self.assertEqual(self._exported("Read"), {})
+        self.assertEqual(self._exported("Watched"), {7 + mu._AP_ANIME_ID_OFFSET: "Gamma"})
+        self.assertIn("Kept the saved pages", text)
+        self.assertEqual(len(os.listdir(self.import_dir)), 3)
+
+    def test_yes_deletes_the_pages_read_and_nothing_else(self):
+        """A "Webpage, Complete" folder next to a page may be from another
+        save, and the question was about pages: it is named, not deleted."""
+        self._save("profile.html", _ap_profile(manga_reading=1))
+        self._save("manga-reading.html", _ap_page(_ap_card(1, "Alpha")))
+        self._save("notes.html", "<p>mine</p>")
+        os.makedirs(os.path.join(self.import_dir, "manga-reading_files"))
+
+        text = self._import(answers=["y"])
+
+        self.assertIn("notes.html", text, "a page that was not read is not named")
+        self.assertIn("Deleted the 2 saved page(s)", text)
+        self.assertIn("Left alone: manga-reading_files", text)
+        self.assertEqual(sorted(os.listdir(self.import_dir)), ["manga-reading_files", "notes.html"])
+
+    def test_a_page_saved_again_while_the_question_was_open_is_kept(self):
+        self._save("profile.html", _ap_profile(manga_reading=1))
+        self._save("manga-reading.html", _ap_page(_ap_card(1, "Alpha")))
+
+        def answer(_prompt):
+            self._save("manga-reading.html", _ap_page(_ap_card(1, "Alpha"), _ap_card(2, "Beta")))
+            return "y"
+
+        with patch("builtins.input", answer), _LogCapture() as cap:
+            mu.run_anime_planet_import(_NO_MU_CLIENT)
+
+        self.assertIn("Kept manga-reading.html: it changed after it was read", cap.text)
+        self.assertIn("Deleted 1 of the 2 saved page(s)", cap.text)
+        self.assertEqual(os.listdir(self.import_dir), ["manga-reading.html"])
+
+    def test_an_import_is_compared_with_the_last_export_from_the_site(self):
+        spec = {
+            "": {1: _ap_profile(manga_reading=1, manga_read=1)},
+            "manga/reading": {1: _ap_page(_ap_card(1, "Alpha"))},
+            "manga/read": {1: _ap_page(_ap_card(2, "Beta"))},
+        }
+        with patch.object(mu, "_AnimePlanetClient", lambda: _ApFakeClient(spec)), _LogCapture():
+            mu.run_anime_planet_scan(_NO_MU_CLIENT)
+        self._save("profile.html", _ap_profile(manga_reading=0, manga_read=2))
+        self._save("manga-read.html", _ap_page(_ap_card(1, "Alpha"), _ap_card(2, "Beta")))
+
+        text = self._import()
+
+        self.assertRegex(text, r"Alpha\s+Reading → Read")
+        self.assertNotIn("LIST REMOVED", text)
+        self.assertEqual(len(self._folders()), 2)
+
+    def test_a_list_longer_than_a_page_asks_for_its_other_pages(self):
+        cards = _ap_cards(1, 80)
+        self._save("profile.html", _ap_profile(manga_reading=80))
+        self._save("manga-reading.html", _ap_page(*cards[:35]))
+
+        text = self._import()
+
+        self.assertIn("manga-reading-page2.html", text)
+        self.assertIn("manga/reading?page=3&per_page=560", text)
+        self.assertEqual(self._folders(), [])
+
+        self._save("manga-reading-page2.html", _ap_page(*cards[35:70]))
+        self._save("manga-reading-page3.html", _ap_page(*cards[70:]))
+        self._import()
+
+        self.assertEqual(len(self._exported("Reading")), 80)
+
+    def test_a_huge_count_asks_for_no_more_pages_than_option_4_would_read(self):
+        self._save("profile.html", _ap_profile(manga_reading=10_000_000))
+
+        with patch.object(mu, "MAX_LIST_PAGES", 3):
+            text = self._import()
+
+        self.assertIn("manga-reading-page3.html", text)
+        self.assertNotIn("page4", text)
+
+    def test_a_refusal_keeps_its_traceback_for_the_log_file(self):
+        self._save("profile.html", "<p>hello</p>")
+
+        self.assertIn("Traceback", self._import(level=logging.DEBUG))
+
+    def test_a_short_list_stops_the_import_and_saves_nothing(self):
+        self._save("profile.html", _ap_profile(manga_reading=3))
+        self._save("manga-reading.html", _ap_page(_ap_card(1, "Alpha")))
+
+        text = self._refused()
+
+        self.assertIn("1 of the 3", text)
+        self.assertEqual(self._folders(), [])
+
+    def test_more_titles_than_the_profile_counts_stops_the_import(self):
+        """A list saved at another time than the profile: titles that left the
+        list since would be exported as still on it."""
+        self._save("profile.html", _ap_profile(manga_reading=1))
+        self._save("manga-reading.html", _ap_page(_ap_card(1, "Alpha"), _ap_card(2, "Beta")))
+
+        text = self._refused()
+
+        self.assertIn("more than the 1", text)
+        self.assertEqual(self._folders(), [])
+
+    def test_pages_that_are_not_what_their_name_says_are_refused(self):
+        anime_page = _ap_page(_ap_card(7, "Gamma", "/anime/g", data_type="anime"))
+        stranger = _ap_profile(manga_reading=1).replace("/users/u/", "/users/someone/")
+        cases = {
+            "the bot check saved as the profile": ({"profile.html": _BOT_CHECK_PAGE}, "bot check"),
+            "a page without list counts": ({"profile.html": "<p>hello</p>"}, "no list counts"),
+            "another user's profile": ({"profile.html": stranger}, "someone"),
+            "anime saved as a manga list": (
+                {"profile.html": _ap_profile(manga_reading=1), "manga-reading.html": anime_page},
+                "wrong name",
+            ),
+            "the bot check saved as a list": (
+                {"profile.html": _ap_profile(manga_reading=1), "manga-reading.html": _BOT_CHECK_PAGE},
+                "bot check",
+            ),
+        }
+        for case, (files, message) in cases.items():
+            with self.subTest(case):
+                for name in os.listdir(self.import_dir) if os.path.isdir(self.import_dir) else []:
+                    os.remove(os.path.join(self.import_dir, name))
+                for name, html in files.items():
+                    self._save(name, html)
+                text = self._refused()
+                self.assertIn(message, text)
+                self.assertEqual(self._folders(), [])
+
+    def test_a_page_that_cannot_be_deleted_is_named_and_the_rest_still_go(self):
+        self._save("profile.html", _ap_profile(manga_reading=1))
+        self._save("manga-reading.html", _ap_page(_ap_card(1, "Alpha")))
+        real_remove = os.remove
+
+        def remove(path):
+            if path.endswith("manga-reading.html"):
+                raise PermissionError("in use")
+            real_remove(path)
+
+        with patch.object(mu.os, "remove", remove):
+            text = self._import(answers=["y"])
+
+        self.assertIn("Could not delete", text)
+        self.assertIn("in use", text)
+        self.assertIn("Deleted 1 of the 2 saved page(s)", text)
+        self.assertNotIn("Deleted the", text)
+        self.assertEqual(os.listdir(self.import_dir), ["manga-reading.html"])
+
+    def test_a_short_last_page_is_refused_when_the_limit_cut_nothing_off(self):
+        """Reaching MAX_LIST_PAGES only excuses a shortfall when pages past it
+        were left out; here the list fits in exactly that many."""
+        self._save("profile.html", _ap_profile(manga_reading=4))
+        self._save("manga-reading.html", _ap_page(_ap_card(1, "A"), _ap_card(2, "B")))
+        self._save("manga-reading-page2.html", _ap_page(_ap_card(3, "C")))
+
+        with _small_ap_pages(), patch.object(mu, "MAX_LIST_PAGES", 2):
+            text = self._refused()
+
+        self.assertIn("3 of the 4", text)
+
+    def test_a_list_past_the_page_limit_is_kept_with_a_warning_as_in_option_4(self):
+        self._save("profile.html", _ap_profile(manga_reading=5))
+        self._save("manga-reading.html", _ap_page(_ap_card(1, "A")))
+        self._save("manga-reading-page2.html", _ap_page(_ap_card(2, "B")))
+
+        with _small_ap_pages(), patch.object(mu, "MAX_LIST_PAGES", 2):
+            text = self._import()
+
+        self.assertIn("hit page limit", text)
+        self.assertEqual(self._exported("Reading"), {1: "A", 2: "B"})
+
+    def test_the_owner_check_ignores_letter_case(self):
+        self._save("profile.html", _ap_profile(manga_reading=1).replace("/users/u/", "/users/U/"))
+        self._save("manga-reading.html", _ap_page(_ap_card(1, "Alpha")))
+
+        self._import()
+
+        self.assertEqual(self._exported("Reading"), {1: "Alpha"})
+
+    def test_two_copies_of_one_page_are_not_guessed_between(self):
+        self._save("profile.html", _ap_profile(manga_reading=1))
+        self._save("profile.htm", _ap_profile(manga_reading=1))
+
+        text = self._refused()
+
+        self.assertRegex(text, r"profile\.htm \(saved .+\), profile\.html \(saved .+\)")
+
+    def test_ctrl_c_at_the_delete_question_keeps_the_pages_and_the_export(self):
+        self._save("profile.html", _ap_profile(manga_reading=1))
+        self._save("manga-reading.html", _ap_page(_ap_card(1, "Alpha")))
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            text = self._import(answers=[KeyboardInterrupt])
+
+        self.assertIn("Kept the saved pages", text)
+        self.assertEqual(len(os.listdir(self.import_dir)), 2)
+        self.assertEqual(self._exported("Reading"), {1: "Alpha"})
+
+    def test_a_file_with_no_web_page_in_it_is_named(self):
+        """lxml raises ParserError, not ValueError, for these; it reached the
+        menu with a traceback."""
+        for name, html in (
+            ("profile.html", "<!-- saved from somewhere -->"),
+            ("manga-reading.html", "<!-- nothing -->"),
+        ):
+            with self.subTest(name):
+                self._save("profile.html", _ap_profile(manga_reading=1))
+                self._save(name, html)
+                text = self._refused()
+                self.assertIn(f"{name} holds no web page", text)
+
+    def test_a_page_that_declares_its_encoding_is_read(self):
+        """lxml refuses decoded text that still declares an encoding."""
+        declaration = '<?xml version="1.0" encoding="utf-8"?>\n'
+        self._save("profile.html", declaration + _ap_profile(manga_reading=1))
+        self._save("manga-reading.html", declaration + _ap_page(_ap_card(1, "Alpha")))
+
+        self._import()
+
+        self.assertEqual(self._exported("Reading"), {1: "Alpha"})
+
+    def test_a_page_that_is_not_utf8_is_named(self):
+        self._save("profile.html", "<p>café</p>", encoding="latin-1")
+
+        text = self._refused()
+
+        self.assertIn("profile.html is not UTF-8", text)
+
+    def test_a_profile_with_every_list_at_zero_saves_nothing(self):
+        self._save("profile.html", _ap_profile(manga_reading=0))
+
+        text = self._import()
+
+        self.assertIn("No non-empty Anime-Planet lists", text)
+        self.assertEqual(self._folders(), [])
+
+    def test_without_ap_username_nothing_is_read(self):
+        with patch.object(mu, "AP_USERNAME", ""):
+            text = self._import()
+        self.assertIn("AP_USERNAME is not set", text)
+        self.assertFalse(os.path.isdir(self.import_dir))
+
+    def test_option_5_is_on_the_menu(self):
+        calls = []
+        with (
+            patch.object(mu, "check_site_reachable", return_value=True),
+            patch.object(mu, "login", return_value="tok"),
+            patch.object(mu, "logout"),
+            patch.object(mu, "run_anime_planet_import", lambda _client: calls.append("import")),
+            patch("httpx.Client", return_value=MagicMock()),
+            patch("builtins.input", side_effect=["5", "0"]),
+            contextlib.redirect_stdout(io.StringIO()) as out,
+        ):
+            mu.main()
+
+        self.assertEqual(calls, ["import"])
+        self.assertIn("5. Import my Anime-Planet lists", out.getvalue())
 
 
 # ==================== related-series discovery ====================

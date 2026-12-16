@@ -52,7 +52,7 @@ ENV_TEMPLATE = """# Mangaupdates Credentials
 MU_USERNAME=
 MU_PASSWORD=
 
-# Anime-Planet Username (Option 4)
+# Anime-Planet Username (Options 4 and 5)
 # Public list export uses your profile URL: https://www.anime-planet.com/users/{AP_USERNAME}
 AP_USERNAME=
 """
@@ -89,6 +89,9 @@ AP_USERNAME = os.getenv("AP_USERNAME", "")
 # site's own tree keeps its diffs and MAX_EXPORTS rotation independent.
 EXPORTS_DIR = os.path.join(BASE_DIR, "exports")
 AP_EXPORTS_DIR = os.path.join(BASE_DIR, "exports", "anime-planet")
+# Option 5 reads Anime-Planet pages saved from a browser out of this folder.
+# Created when option 5 first runs, not here: most runs never use it.
+AP_IMPORT_DIR = os.path.join(BASE_DIR, "imports", "anime-planet")
 LOGS_DIR = os.path.join(BASE_DIR, "logs")
 
 # Ensure directories exist
