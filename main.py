@@ -1,6 +1,5 @@
 import concurrent.futures
 import contextlib
-import glob
 import json
 import math
 import os
@@ -11,7 +10,6 @@ import sys
 import tempfile
 import time
 import unicodedata
-import webbrowser
 from collections.abc import Callable
 from datetime import datetime, timedelta
 from typing import Any, NamedTuple, Protocol
@@ -19,9 +17,7 @@ from typing import Any, NamedTuple, Protocol
 import httpx
 
 from config.config import (
-    AP_EXPORTS_DIR,
     API_BASE_URL,
-    DOWNLOADS_DIR,
     EXPORTS_DIR,
     ITEMS_PER_PAGE,
     LIST_PAGE_WORKERS,
@@ -555,8 +551,8 @@ class _ManifestEntry(NamedTuple):
 
     file: str
     # None when the folder does not know it: a manifest written before ids
-    # were recorded, or a site (Anime-Planet) whose lists carry none. Unknown
-    # is not the same as different -- such a list is matched by title.
+    # were recorded. Unknown is not the same as different -- such a list is
+    # matched by title.
     list_id: Any
     title: str
 
@@ -601,24 +597,15 @@ def _read_manifest(folder: str) -> dict[str, _ManifestEntry] | None:
 
 def save_exports(
     exports: dict[str, list[dict]],
-    exports_dir: str | None = None,
     identities: dict[str, _ListIdentity] | None = None,
 ) -> str:
     """Save each list to a timestamped folder. Returns the folder path.
-
-    exports_dir scopes the snapshot tree: option 1 uses the default
-    (MangaUpdates) folder and option 4 passes its own, so the two sites'
-    exports never diff against each other and rotation stays per site.
-    None reads config's EXPORTS_DIR at call time -- a bound default would
-    have frozen the import-time path and ignored every test/override.
 
     identities, keyed like exports, records each list's id and real title in
     the manifest so the next comparison can follow a list across a rename or
     a shifted duplicate-title suffix. A list without one is stored with an
     unknown id and matched by title, exactly as before ids were recorded.
     """
-    if exports_dir is None:
-        exports_dir = EXPORTS_DIR
     # Two runs inside the same second produce the same folder name, and
     # os.replace onto an existing non-empty directory fails -- on Windows
     # with PermissionError. The run would then die *after* every list had
@@ -627,11 +614,11 @@ def save_exports(
     # keeps working for ordering and rotation.
     stamp = datetime.now()
     folder_name = stamp.strftime(EXPORT_FOLDER_FORMAT)
-    folder_path = os.path.join(exports_dir, folder_name)
+    folder_path = os.path.join(EXPORTS_DIR, folder_name)
     while os.path.exists(folder_path):
         stamp += timedelta(seconds=1)
         folder_name = stamp.strftime(EXPORT_FOLDER_FORMAT)
-        folder_path = os.path.join(exports_dir, folder_name)
+        folder_path = os.path.join(EXPORTS_DIR, folder_name)
 
     # Write into a temporary folder first and only reveal it under its final
     # name once every file has been written successfully. Writing directly
@@ -652,9 +639,9 @@ def save_exports(
     # save_finished_series build their reports with mkstemp(suffix=".tmp") in
     # this same folder, and only directories were being swept, so a crash
     # mid-report left a stray file that nothing would ever remove.
-    if os.path.isdir(exports_dir):
-        for entry in os.listdir(exports_dir):
-            entry_path = os.path.join(exports_dir, entry)
+    if os.path.isdir(EXPORTS_DIR):
+        for entry in os.listdir(EXPORTS_DIR):
+            entry_path = os.path.join(EXPORTS_DIR, entry)
             if entry_path == tmp_folder_path or not entry.endswith(".tmp"):
                 continue
             with contextlib.suppress(OSError):
@@ -704,11 +691,8 @@ def _extract_series(item) -> dict | None:
     return series if isinstance(series, dict) else None
 
 
-def get_series_ids(items: list[dict]) -> dict[Any, str]:
-    """Extract {series_id: title} from a list export.
-
-    MangaUpdates' ids are numbers, Anime-Planet's are text (see _ap_read_export).
-    """
+def get_series_ids(items: list[dict]) -> dict[int, str]:
+    """Extract {series_id: title} from a list export."""
     result = {}
     for item in items:
         series = _extract_series(item)
@@ -1342,12 +1326,8 @@ def _is_export_folder(name: str) -> bool:
     return True
 
 
-def _export_folders(exports_dir: str | None = None) -> list[str]:
-    """Every export snapshot in exports_dir, oldest first.
-
-    exports_dir defaults to config's EXPORTS_DIR, read at call time (a
-    default-argument binding would have frozen the import-time value and
-    silently ignored every override of EXPORTS_DIR).
+def _export_folders() -> list[str]:
+    """Every export snapshot in exports/, oldest first.
 
     find_previous_export and rotate_exports each used to decide for
     themselves what counted, and both accepted *any* directory. That was
@@ -1357,30 +1337,22 @@ def _export_folders(exports_dir: str | None = None) -> list[str]:
     comparison would happily diff against it and report every series as new.
     Deciding it once, here, is the only way the two can agree.
     """
-    if exports_dir is None:
-        exports_dir = EXPORTS_DIR
-    if not os.path.isdir(exports_dir):
+    if not os.path.isdir(EXPORTS_DIR):
         return []
     names = [
         name
-        for name in os.listdir(exports_dir)
-        if _is_export_folder(name) and os.path.isdir(os.path.join(exports_dir, name))
+        for name in os.listdir(EXPORTS_DIR)
+        if _is_export_folder(name) and os.path.isdir(os.path.join(EXPORTS_DIR, name))
     ]
     return sorted(names, key=_parse_folder_date)
 
 
 def find_previous_export(current_folder: str) -> str | None:
-    """Find the most recent export folder before current_folder.
-
-    Scopes the search to the current folder's own tree: each site has its
-    own export base, and a MangaUpdates run must never be diffed against an
-    Anime-Planet snapshot sitting alongside it.
-    """
+    """Find the most recent export folder before current_folder."""
     current_dt = _parse_folder_date(os.path.basename(current_folder))
-    exports_dir = os.path.dirname(current_folder)
-    folders = [name for name in _export_folders(exports_dir) if _parse_folder_date(name) < current_dt]
+    folders = [name for name in _export_folders() if _parse_folder_date(name) < current_dt]
     if folders:
-        return os.path.join(exports_dir, folders[-1])
+        return os.path.join(EXPORTS_DIR, folders[-1])
     return None
 
 
@@ -1409,9 +1381,9 @@ def _match_previous_lists(prev_folder: str, current: dict[str, _ManifestEntry]) 
     could be the one reported gone.
 
     Now a list is matched by its site id where both sides know it, then by
-    key only where at least one side does not -- an older manifest, or a site
-    without ids -- and never across two known, different ids. A key the
-    previous manifest does not list is a new list, not a filename to guess.
+    key only where at least one side does not -- an older manifest -- and never
+    across two known, different ids. A key the previous manifest does not list
+    is a new list, not a filename to guess.
     """
     previous = _read_manifest(prev_folder)
     if previous is None:
@@ -1542,7 +1514,7 @@ def compare_exports(current_folder: str, exports: dict[str, list[dict]]) -> bool
     # Where each series was last time: (list name, whether that list is gone).
     # The flag, not the name, says a gone list was left: its name can equal a
     # current list's, and a name comparison alone would then miss the move.
-    prev_sid_to_list: dict[int | str, tuple[str, bool]] = {}
+    prev_sid_to_list: dict[int, tuple[str, bool]] = {}
     for list_title, ids in gone_ids_by_list.items():
         for sid in ids:
             prev_sid_to_list[sid] = (gone_label[list_title], True)
@@ -1550,15 +1522,15 @@ def compare_exports(current_folder: str, exports: dict[str, list[dict]]) -> bool
         for sid in ids:
             prev_sid_to_list[sid] = (list_title, False)
 
-    cur_sid_to_list: dict[int | str, str] = {}
-    cur_sid_to_name: dict[int | str, str] = {}
+    cur_sid_to_list: dict[int, str] = {}
+    cur_sid_to_name: dict[int, str] = {}
     for list_title, ids in cur_ids_by_list.items():
         for sid, name in ids.items():
             cur_sid_to_list[sid] = list_title
             cur_sid_to_name[sid] = name
 
     # Detect movements (series that changed lists)
-    moved: dict[int | str, tuple[str, str, str]] = {}  # sid -> (title, old_list, new_list)
+    moved: dict[int, tuple[str, str, str]] = {}  # sid -> (title, old_list, new_list)
     for sid, new_list in cur_sid_to_list.items():
         old = prev_sid_to_list.get(sid)
         if old is None:
@@ -1709,25 +1681,16 @@ def compare_exports(current_folder: str, exports: dict[str, list[dict]]) -> bool
     return has_changes
 
 
-def rotate_exports(exports_dir: str | None = None) -> None:
-    """Keep only the newest MAX_EXPORTS folders, delete the rest.
-
-    None reads config's EXPORTS_DIR at call time, matching _export_folders
-    and save_exports -- a bound default would freeze the import-time path.
-    """
-    if exports_dir is None:
-        exports_dir = EXPORTS_DIR
-    if not os.path.isdir(exports_dir):
-        return
-
-    # Only this program's own snapshots. Anything else in exports_dir -- a
+def rotate_exports() -> None:
+    """Keep only the newest MAX_EXPORTS folders, delete the rest."""
+    # Only this program's own snapshots. Anything else in exports/ -- a
     # folder the user put there, one from another tool -- is not ours to
     # count or delete.
-    folders = _export_folders(exports_dir)
+    folders = _export_folders()
 
     while len(folders) > MAX_EXPORTS:
         oldest = folders.pop(0)
-        path = os.path.join(exports_dir, oldest)
+        path = os.path.join(EXPORTS_DIR, oldest)
         try:
             shutil.rmtree(path)
             log.info("Deleted old export: %s", oldest)
@@ -1746,45 +1709,7 @@ def show_menu() -> None:
     print("  1. Scan my lists (export + compare with last run)")
     print("  2. Check related series not already in your lists")
     print("  3. Check Wish List for finished/cancelled series (ready to read)")
-    print("  4. Scan my Anime-Planet lists (export + compare with last run)")
     print("  0. Exit\n")
-
-
-def _save_and_compare(
-    exports: dict[str, list[dict]],
-    start_time: float,
-    exports_dir: str | None = None,
-    identities: dict[str, _ListIdentity] | None = None,
-) -> None:
-    """Save an export, diff it against the last one in its tree, and sum it up.
-
-    Options 1 and 4 both end here. exports_dir and identities are
-    save_exports' own: which site's tree, and the ids of its lists.
-    """
-    log.info("Saving exports...")
-    folder = save_exports(exports, exports_dir, identities)
-    log.info("Exports saved to: %s", folder)
-
-    try:
-        has_changes = compare_exports(folder, exports)
-    finally:
-        # The export is already on disk by this point. If the diff fails,
-        # rotation must still run or exports/ grows past MAX_EXPORTS without
-        # bound across repeated failures.
-        rotate_exports(exports_dir)
-
-    if not has_changes:
-        log.info("Run ended with no changes since previous export.")
-
-    elapsed = time.time() - start_time
-    total_items = sum(len(items) for items in exports.values())
-    log.info("")
-    for line in _box(
-        [
-            term.title(f"  📊 Summary: {len(exports)} list(s), {total_items} item(s), in {elapsed:.1f}s"),
-        ]
-    ):
-        log.info(line)
 
 
 def run_scan_lists(client: _ClientLike) -> None:
@@ -1802,7 +1727,31 @@ def run_scan_lists(client: _ClientLike) -> None:
     # The same keys export_all_lists stored the lists under, with each one's
     # id, so the next run can tell a list apart from another of the same name.
     identities = {key: _ListIdentity(list_id, title) for key, list_id, title in _plan_list_keys(lists)}
-    _save_and_compare(exports, start_time, identities=identities)
+
+    log.info("Saving exports...")
+    folder = save_exports(exports, identities)
+    log.info("Exports saved to: %s", folder)
+
+    try:
+        has_changes = compare_exports(folder, exports)
+    finally:
+        # The export is already on disk by this point. If the diff fails,
+        # rotation must still run or exports/ grows past MAX_EXPORTS without
+        # bound across repeated failures.
+        rotate_exports()
+
+    if not has_changes:
+        log.info("Run ended with no changes since previous export.")
+
+    elapsed = time.time() - start_time
+    total_items = sum(len(items) for items in exports.values())
+    log.info("")
+    for line in _box(
+        [
+            term.title(f"  📊 Summary: {len(exports)} list(s), {total_items} item(s), in {elapsed:.1f}s"),
+        ]
+    ):
+        log.info(line)
 
 
 def run_related_check(client: _ClientLike) -> None:
@@ -1876,155 +1825,6 @@ def run_finished_check(client: _ClientLike) -> None:
     log.info("Ready-to-read report saved to: %s (%d of %d found)", path, len(lookups.found), checked)
 
 
-# ==================== Anime-Planet ====================
-# Option 4. Anime-Planet has no API, and it answers programs with a Cloudflare
-# bot check (HTTP 403), its login and export pages included. Getting past that
-# check is not something this tool does. But the site lets its members export
-# their own lists, so the browser downloads those -- one JSON file for manga,
-# one for anime -- and this picks the two files up.
-
-AP_EXPORT_PAGE = "https://www.anime-planet.com/users/export_list.php"
-
-# The statuses an export file uses, and the list each one is saved as. The
-# names are the site's own, except that manga and anime both have "stalled"
-# and "dropped": those say which they are, or one list would overwrite the
-# other. Every list is exported even when it is empty, so a list emptied since
-# the last export reads as a move and not as a removed list.
-AP_LISTS = {
-    "manga": {
-        "read": "Read",
-        "reading": "Reading",
-        "want to read": "Want to Read",
-        "stalled": "Manga Stalled",
-        "dropped": "Manga Dropped",
-        "won't read": "Won't Read",
-    },
-    "anime": {
-        "watched": "Watched",
-        "watching": "Watching",
-        "want to watch": "Want to Watch",
-        "stalled": "Anime Stalled",
-        "dropped": "Anime Dropped",
-        "won't watch": "Won't Watch",
-    },
-}
-
-
-def _ap_downloads(after: float = 0) -> dict[str, str]:
-    """The newest export file of each kind in Downloads, saved later than `after`.
-
-    An empty file is the placeholder some browsers create while they are still
-    downloading, so it does not count yet.
-    """
-    found = {}
-    for kind in AP_LISTS:
-        saved = []
-        for path in glob.glob(os.path.join(glob.escape(DOWNLOADS_DIR), f"export-{kind}-*.json")):
-            # The browser can replace its placeholder between the two looks.
-            with contextlib.suppress(FileNotFoundError):
-                stat = os.stat(path)
-                if stat.st_size and stat.st_mtime > after:
-                    saved.append((stat.st_mtime, path))
-        if saved:
-            found[kind] = max(saved)[1]
-    return found
-
-
-def _ap_wait_for_downloads() -> dict[str, str]:
-    """Open the export page in the browser and wait until both files are saved."""
-    since = time.time()
-    log.info("Opening Anime-Planet's export page in your browser:")
-    log.info("  %s", AP_EXPORT_PAGE)
-    log.info("  Log in if it asks you to, then export both your manga and your anime.")
-    log.info("Waiting for the two files in %s (Ctrl+C to stop)...", DOWNLOADS_DIR)
-    if not webbrowser.open(AP_EXPORT_PAGE):
-        log.warning("  The browser did not open. Open the address above yourself.")
-    found: dict[str, str] = {}
-    while len(found) < len(AP_LISTS):
-        time.sleep(1)
-        new = _ap_downloads(since)
-        for kind in new.keys() - found.keys():
-            log.info("  Got %s", os.path.basename(new[kind]))
-        found = new
-    return found
-
-
-def _ap_read_export(path: str, kind: str) -> tuple[str, dict[str, list[dict]]]:
-    """One export file's account name, and its titles sorted into their lists.
-
-    Each item is shaped like a MangaUpdates one ("record.series"), so saving
-    and comparing work on it unchanged, with everything the site exported for
-    the title kept under "entry". The file holds no ids, so the title is the
-    id, next to its kind: a manga and its anime often share their name.
-
-    A file that does not hold what is expected stops the export. Skipping the
-    part that cannot be read would report those titles as removed.
-    """
-    lists: dict[str, list[dict]] = {label: [] for label in AP_LISTS[kind].values()}
-    try:
-        with open(path, encoding="utf-8-sig") as f:
-            data = json.load(f)
-        user = data["user"]["name"]
-        if data["export"]["type"] != kind or not isinstance(data["entries"], list):
-            raise ValueError(f"no list of {kind} entries")
-        for entry in data["entries"]:
-            title, status = entry["name"], entry["status"]
-            if not (isinstance(title, str) and title and isinstance(status, str) and status):
-                raise ValueError(f"an entry without a name or status: {entry}")
-            # A status this tool does not know yet gets a list of its own.
-            label = AP_LISTS[kind].get(status, f"{kind.capitalize()} {status}")
-            item = {"record": {"series": {"id": f"{kind}:{title}", "title": title}}, "entry": entry}
-            lists.setdefault(label, []).append(item)
-    except (ValueError, LookupError, TypeError) as exc:
-        raise ValueError(
-            f"{os.path.basename(path)} is not an Anime-Planet {kind} export this tool can read ({exc}). "
-            "Nothing was saved."
-        ) from exc
-    return user, lists
-
-
-def run_anime_planet_export(client: _ClientLike) -> None:
-    """Option 4: export the Anime-Planet lists, and diff them against the previous run."""
-    paths = _ap_downloads()
-    if len(paths) == len(AP_LISTS):
-        # Left from a download this tool did not ask for, so possibly old.
-        names = " and ".join(
-            f"{os.path.basename(path)} ({datetime.fromtimestamp(os.path.getmtime(path)):%d.%m.%Y %H:%M})"
-            for path in paths.values()
-        )
-        question = f"Your Downloads folder already holds {names}. Use these, and delete them afterwards? (y/n): "
-        if not term.confirm(question):
-            paths = _ap_wait_for_downloads()
-    else:
-        paths = _ap_wait_for_downloads()
-
-    start_time = time.time()
-    log.info("Exporting lists...")
-    exports: dict[str, list[dict]] = {}
-    users = {}
-    for kind, path in paths.items():
-        users[kind], lists = _ap_read_export(path, kind)
-        exports.update(lists)
-    if users["manga"] != users["anime"]:
-        raise ValueError(
-            f"The two files are from different accounts: manga from {users['manga']}, anime from {users['anime']}. "
-            "Nothing was saved. Export both again from one account."
-        )
-    for label, items in exports.items():
-        log.info("  %s: %d item(s)", label, len(items))
-
-    _save_and_compare(exports, start_time, AP_EXPORTS_DIR)
-
-    # Everything in them is in the export now; left in Downloads, the next run
-    # would find them and ask about them.
-    for path in paths.values():
-        try:
-            os.remove(path)
-            log.info("Deleted %s from Downloads", os.path.basename(path))
-        except OSError as exc:
-            log.warning("Could not delete %s: %s", path, exc)
-
-
 def _session_rejected(exc: BaseException) -> bool:
     """Whether MangaUpdates answered 401: it no longer accepts the session token."""
     return isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 401
@@ -2075,7 +1875,6 @@ def main():
             "1": run_scan_lists,
             "2": run_related_check,
             "3": run_finished_check,
-            "4": run_anime_planet_export,
         }
         try:
             while True:
@@ -2085,10 +1884,10 @@ def main():
                     # asked again. A closed stdin, or a run of unusable
                     # answers, gives "0" -- the choice that changes nothing.
                     choice = term.ask(
-                        "Enter your choice (0-4): ",
+                        "Enter your choice (0-3): ",
                         ("0", *actions),
                         safe="0",
-                        hint="type a number between 0 and 4",
+                        hint="type a number between 0 and 3",
                     )
                 except KeyboardInterrupt:
                     # Ctrl+C at the prompt is a way of saying "done", not a

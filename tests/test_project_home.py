@@ -45,13 +45,12 @@ def _resolve(env_value: str | None) -> dict[str, str]:
     """Import config in a clean subprocess and report where its paths landed."""
     env = dict(os.environ)
     env.pop(HOME_VAR, None)
-    env.pop("DOWNLOADS_DIR", None)
     if env_value is not None:
         env[HOME_VAR] = env_value
     # Keep the child from inheriting a parent's idea of where the repo is.
     env["PYTHONPATH"] = str(REPO_ROOT)
 
-    wanted = [ROOT_ATTR, *PATH_ATTRS, "DOWNLOADS_DIR"]
+    wanted = [ROOT_ATTR, *PATH_ATTRS]
     code = (
         "import json, sys;"
         f"import {CONFIG_MODULE} as c;"
@@ -112,12 +111,3 @@ class TestOverrideRelocatesEverything:
         """Relative paths would otherwise move with the working directory."""
         result = _resolve(".")
         assert Path(result[ROOT_ATTR]).is_absolute()
-
-
-class TestDownloadsFolder:
-    """Not under the project home: it is the browser's folder."""
-
-    def test_it_is_the_users_own_downloads_unless_env_names_another(self, tmp_path):
-        assert Path(_resolve(str(tmp_path))["DOWNLOADS_DIR"]) == Path.home() / "Downloads"
-        (tmp_path / ".env").write_text("DOWNLOADS_DIR=~/elsewhere\n", encoding="utf-8")
-        assert Path(_resolve(str(tmp_path))["DOWNLOADS_DIR"]) == Path.home() / "elsewhere"

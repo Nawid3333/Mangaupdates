@@ -15,9 +15,6 @@ Without credentials only the public API is read: a series search and one
 series' details. With MU_USERNAME and MU_PASSWORD it also logs in and reads
 the list index and one page of one list. Nothing is ever changed.
 
-Anime-Planet is not checked: the tool never contacts it. Option 4 reads the
-export files your browser downloads there.
-
 The report carries check names, status codes and counts only -- never a
 username, list names or titles -- because the issue it feeds may be public.
 The tool's own console log is silenced for the same reason: it names the
