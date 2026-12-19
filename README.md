@@ -16,7 +16,6 @@ A menu-driven Python tool for your [MangaUpdates](https://www.mangaupdates.com/)
   - **Honest about a broken comparison** — if the previous export exists but can't be read, that's reported explicitly ("previous export could not be read – cannot compare") instead of being treated as an empty export, which would report every current series as newly added
 - **Option 2 — Related series**: looks up every series' MangaUpdates "Related Series" section and reports anything not already in one of your lists to `exports/related.txt`, overwritten fresh each run
 - **Option 3 — Ready to read**: checks every series on your Wish List against MangaUpdates' own completion flag and reports the ones that have finished releasing (including cancelled/discontinued — nothing more is coming there either) to `exports/ready_to_read.txt`, overwritten fresh each run. A series still mid-release in any format (e.g. an ongoing webtoon re-release of an otherwise-complete print run) is correctly left out. If your account has more than one list literally named "Wish List", this checks the first and warns you which one it picked rather than silently guessing
-- **Option 4 — Anime-Planet lists**: the same export and comparison for your [Anime-Planet](https://www.anime-planet.com/) manga and anime lists, read from the two files Anime-Planet's own list export gives you. It opens that page in your browser, waits for the two downloads, and saves every list to `exports/anime-planet/<timestamp>/` — its own tree, so the two sites are never compared with each other. See [Anime-Planet lists](#anime-planet-lists-option-4)
 - **Concurrent lookups** — options 2 and 3 both make one API request per series, run concurrently across `SERIES_LOOKUP_WORKERS` threads; the API doesn't charge for either endpoint, so there's no reason to do it one at a time
 - **Concurrent list paging** — page 1 of a list already reports `total_hits`, so there is nothing to discover by walking pages one at a time: every list's first page is fetched at once, then every remaining page at once. Same number of requests, two round trips instead of one list's pages after another's
 - **Reports are reproducible, not just correct** — options 2 and 3 look up series concurrently, so results arrive in whatever order the network happens to finish them in. Both reports sort explicitly (title, then id as a tiebreak) before writing, so the same account state always produces byte-identical output, run after run — confirmed live: before this, two runs over identical data produced two differently-ordered reports
@@ -42,10 +41,9 @@ Options:
   1. Scan my lists (export + compare with last run)
   2. Check related series not already in your lists
   3. Check Wish List for finished/cancelled series (ready to read)
-  4. Scan my Anime-Planet lists (export + compare with last run)
   0. Exit
 
-Enter your choice (0-4): 1
+Enter your choice (0-3): 1
 Fetching user lists...
 Found 5 list(s): Reading List, Wish List, Complete List, Unfinished List, On Hold List
 Exporting lists...
@@ -82,10 +80,9 @@ Options:
   1. Scan my lists (export + compare with last run)
   2. Check related series not already in your lists
   3. Check Wish List for finished/cancelled series (ready to read)
-  4. Scan my Anime-Planet lists (export + compare with last run)
   0. Exit
 
-Enter your choice (0-4): 0
+Enter your choice (0-3): 0
 Goodbye!
 Logged out
 Done!
@@ -122,8 +119,6 @@ Done!
    MU_USERNAME=your_username
    MU_PASSWORD=your_password
    ```
-
-   Option 4 needs nothing here: you log in to Anime-Planet in your browser.
 
 ### Install it as a command
 
@@ -174,21 +169,9 @@ no configuration at all.
 python main.py
 ```
 
-You'll see your logged-in account and whether the API is reachable, then a menu to pick an option from 1 to 4 (repeatable — it returns to the menu after each one, until you choose `0`).
+You'll see your logged-in account and whether the API is reachable, then a menu to pick an option from 1 to 3 (repeatable — it returns to the menu after each one, until you choose `0`).
 
-Option 1's exports are saved to `exports/<timestamp>/` and option 4's to `exports/anime-planet/<timestamp>/` — separate trees, each with its own `_manifest.json` and its own rotation, so the two sites' snapshots never diff against or count toward each other. Options 2 and 3 each write a single stable, always-overwritten report: `exports/related.txt` and `exports/ready_to_read.txt`.
-
-### Anime-Planet lists (option 4)
-
-Anime-Planet has no API and answers programs with a bot check, which this tool does not try to get past. Your browser passes it, and the site lets you export your own lists, so option 4 works with that:
-
-1. Choose option 4. It opens <https://www.anime-planet.com/users/export_list.php> in your browser.
-2. Log in there if it asks you to, and export both your manga and your anime. The two files (`export-manga-<you>.json` and `export-anime-<you>.json`) go to your Downloads folder.
-3. Option 4 sees them arrive, saves your lists, shows what changed since the last export, and deletes the two files from Downloads.
-
-If both files are already in Downloads when you choose option 4, it shows their dates and asks whether to use them (y/n). Ctrl+C stops the waiting. If your browser saves somewhere else, add `DOWNLOADS_DIR=<that folder>` to your `.env`.
-
-Anime-Planet's files name titles without an id or a link, so a title the site renames shows up once as removed and added. So does every title in the first comparison with an export made before version 2.4, which still had ids. What the files hold about each title (status, rating, progress, dates) is kept in the export; their header (account name, export date, format version) is not.
+Option 1's exports are saved to `exports/<timestamp>/`. Options 2 and 3 each write a single stable, always-overwritten report: `exports/related.txt` and `exports/ready_to_read.txt`.
 
 ## Project Structure
 
@@ -215,7 +198,7 @@ Settings can be adjusted in `config/config.py`:
 
 | Setting                 | Default | Description                                                                                                                                                                                                               |
 | ----------------------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `MAX_EXPORTS`           | `3`     | Number of export snapshots to keep (options 1 and 4)                                                                                                                                                                      |
+| `MAX_EXPORTS`           | `3`     | Number of export snapshots to keep (option 1)                                                                                                                                                                             |
 | `ITEMS_PER_PAGE`        | `100`   | Items per API page request                                                                                                                                                                                                |
 | `MAX_RETRIES`           | `3`     | Attempts per API request before giving up                                                                                                                                                                                 |
 | `RETRY_DELAY`           | `5`     | Seconds to wait before retrying, when the server does not send a `Retry-After` header. A random spread of up to `RETRY_JITTER` (1s, in `main.py`) is added on top                                                         |
@@ -242,7 +225,7 @@ python -m unittest discover -s tests
 
 Line coverage of `main.py` is 99%.
 
-Runs offline — no credentials or network access needed. Covers filename collision handling (including the case-insensitive-filesystem variant), the export manifest, crash-safety of `save_exports` (including recovering from a previous crashed run's leftover files), export rotation, the retry/rate-limit logic, related-series discovery (including a genuine wall-clock concurrency proof, not just a correctness check), the Wish List completion check (including the mixed-format trap where one release format says "Complete" while another is still active), the Anime-Planet export (waiting for the downloads, unreadable files, cleaning up), resilience to malformed API responses and list items, report-ordering reproducibility, and every process exit code the program can produce.
+Runs offline — no credentials or network access needed. Covers filename collision handling (including the case-insensitive-filesystem variant), the export manifest, crash-safety of `save_exports` (including recovering from a previous crashed run's leftover files), export rotation, the retry/rate-limit logic, related-series discovery (including a genuine wall-clock concurrency proof, not just a correctness check), the Wish List completion check (including the mixed-format trap where one release format says "Complete" while another is still active), resilience to malformed API responses and list items, report-ordering reproducibility, and every process exit code the program can produce.
 
 ## Monthly site check
 

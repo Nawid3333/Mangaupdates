@@ -74,18 +74,8 @@ def ensure_env_file():
 USERNAME = os.getenv("MU_USERNAME", "")
 PASSWORD = os.getenv("MU_PASSWORD", "")
 
-# Paths. MangaUpdates and Anime-Planet get separate export trees: option 1
-# and option 4 share compare_exports/rotate_exports, and with one shared
-# folder every run diffed against whichever site ran last -- a MangaUpdates
-# run after an Anime-Planet run reported every MangaUpdates list as "NEW
-# LIST" and every Anime-Planet list as "REMOVED" (and vice versa). Each
-# site's own tree keeps its diffs and MAX_EXPORTS rotation independent.
+# Paths
 EXPORTS_DIR = os.path.join(BASE_DIR, "exports")
-AP_EXPORTS_DIR = os.path.join(BASE_DIR, "exports", "anime-planet")
-# Where your browser saves downloads: option 4 picks Anime-Planet's two export
-# files up here, and deletes them once they are exported. DOWNLOADS_DIR in .env
-# names another folder.
-DOWNLOADS_DIR = os.path.expanduser(os.getenv("DOWNLOADS_DIR") or os.path.join("~", "Downloads"))
 LOGS_DIR = os.path.join(BASE_DIR, "logs")
 
 # Ensure directories exist
