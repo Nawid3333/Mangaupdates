@@ -1937,7 +1937,8 @@ def _ap_wait_for_downloads() -> dict[str, str]:
     log.info("  %s", AP_EXPORT_PAGE)
     log.info("  Log in if it asks you to, then export both your manga and your anime.")
     log.info("Waiting for the two files in %s (Ctrl+C to stop)...", DOWNLOADS_DIR)
-    webbrowser.open(AP_EXPORT_PAGE)
+    if not webbrowser.open(AP_EXPORT_PAGE):
+        log.warning("  The browser did not open. Open the address above yourself.")
     found: dict[str, str] = {}
     while len(found) < len(AP_LISTS):
         time.sleep(1)
@@ -1948,8 +1949,8 @@ def _ap_wait_for_downloads() -> dict[str, str]:
     return found
 
 
-def _ap_read_export(path: str, kind: str) -> dict[str, list[dict]]:
-    """Sort one export file's titles into their lists.
+def _ap_read_export(path: str, kind: str) -> tuple[str, dict[str, list[dict]]]:
+    """One export file's account name, and its titles sorted into their lists.
 
     Each item is shaped like a MangaUpdates one ("record.series"), so saving
     and comparing work on it unchanged, with everything the site exported for
@@ -1963,6 +1964,7 @@ def _ap_read_export(path: str, kind: str) -> dict[str, list[dict]]:
     try:
         with open(path, encoding="utf-8-sig") as f:
             data = json.load(f)
+        user = data["user"]["name"]
         if data["export"]["type"] != kind or not isinstance(data["entries"], list):
             raise ValueError(f"no list of {kind} entries")
         for entry in data["entries"]:
@@ -1978,7 +1980,7 @@ def _ap_read_export(path: str, kind: str) -> dict[str, list[dict]]:
             f"{os.path.basename(path)} is not an Anime-Planet {kind} export this tool can read ({exc}). "
             "Nothing was saved."
         ) from exc
-    return lists
+    return user, lists
 
 
 def run_anime_planet_export(client: _ClientLike) -> None:
@@ -1990,7 +1992,8 @@ def run_anime_planet_export(client: _ClientLike) -> None:
             f"{os.path.basename(path)} ({datetime.fromtimestamp(os.path.getmtime(path)):%d.%m.%Y %H:%M})"
             for path in paths.values()
         )
-        if not term.confirm(f"Your Downloads folder already holds {names}. Use these? (y/n): "):
+        question = f"Your Downloads folder already holds {names}. Use these, and delete them afterwards? (y/n): "
+        if not term.confirm(question):
             paths = _ap_wait_for_downloads()
     else:
         paths = _ap_wait_for_downloads()
@@ -1998,13 +2001,17 @@ def run_anime_planet_export(client: _ClientLike) -> None:
     start_time = time.time()
     log.info("Exporting lists...")
     exports: dict[str, list[dict]] = {}
+    users = {}
     for kind, path in paths.items():
-        exports.update(_ap_read_export(path, kind))
+        users[kind], lists = _ap_read_export(path, kind)
+        exports.update(lists)
+    if users["manga"] != users["anime"]:
+        raise ValueError(
+            f"The two files are from different accounts: manga from {users['manga']}, anime from {users['anime']}. "
+            "Nothing was saved. Export both again from one account."
+        )
     for label, items in exports.items():
         log.info("  %s: %d item(s)", label, len(items))
-    if not any(exports.values()):
-        log.warning("Both files are empty – nothing to export")
-        return
 
     _save_and_compare(exports, start_time, AP_EXPORTS_DIR)
 

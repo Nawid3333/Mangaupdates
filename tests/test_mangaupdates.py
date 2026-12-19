@@ -1944,9 +1944,9 @@ def _ap_entry(name: str, status: str) -> dict:
     return {"name": name, "status": status, "started": None, "completed": None, "rating": 0, **progress}
 
 
-def _ap_file(kind: str, *entries: dict) -> str:
+def _ap_file(kind: str, *entries: dict, user: str = "u") -> str:
     export = {"type": kind, "date": "2026-12-19 18:21+0000", "version": "0.1a"}
-    return json.dumps({"user": {"name": "u"}, "export": export, "entries": list(entries)})
+    return json.dumps({"user": {"name": user}, "export": export, "entries": list(entries)})
 
 
 class TestAnimePlanetExport(TempExportsCase):
@@ -1958,14 +1958,19 @@ class TestAnimePlanetExport(TempExportsCase):
         self.downloads = os.path.join(self.dir.name, "Down [1] loads")
         os.makedirs(self.downloads)
         self.opened: list[str] = []
+        self.browser_opens = True
         for target, name, value in (
             (mu, "AP_EXPORTS_DIR", self.ap_dir),
             (mu, "DOWNLOADS_DIR", self.downloads),
-            (mu.webbrowser, "open", self.opened.append),
+            (mu.webbrowser, "open", self._open),
         ):
             patcher = patch.object(target, name, value)
             patcher.start()
             self.addCleanup(patcher.stop)
+
+    def _open(self, url):
+        self.opened.append(url)
+        return self.browser_opens
 
     def _download(self, kind, *entries, text=None, copy="", age=0.0):
         """Save an export file as a browser would, `age` seconds ago."""
@@ -1994,9 +1999,7 @@ class TestAnimePlanetExport(TempExportsCase):
         return mu._strip_ansi(cap.text)
 
     def _folders(self):
-        if not os.path.isdir(self.ap_dir):
-            return []
-        return sorted(d for d in os.listdir(self.ap_dir) if mu._is_export_folder(d))
+        return mu._export_folders(self.ap_dir)
 
     def _exported(self, label):
         with open(os.path.join(self.ap_dir, self._folders()[-1], f"{label}.json"), encoding="utf-8") as f:
@@ -2141,8 +2144,9 @@ class TestAnimePlanetExport(TempExportsCase):
             "not JSON": "<html>Just a moment...</html>",
             "not an object": "[]",
             "the other kind": _ap_file("anime"),
-            "no entries": '{"export": {"type": "manga"}}',
-            "entries of another type": '{"export": {"type": "manga"}, "entries": {}}',
+            "no account name": '{"export": {"type": "manga"}, "entries": []}',
+            "no entries": '{"user": {"name": "u"}, "export": {"type": "manga"}}',
+            "entries of another type": '{"user": {"name": "u"}, "export": {"type": "manga"}, "entries": {}}',
             "an entry that is no object": _ap_file("manga", cast(dict, None)),
             "an entry without a status": _ap_file("manga", {"name": "Alpha"}),
             "an entry with an empty name": _ap_file("manga", _ap_entry("", "read")),
@@ -2156,12 +2160,33 @@ class TestAnimePlanetExport(TempExportsCase):
                 self.assertEqual(self._folders(), [])
                 self.assertEqual(len(os.listdir(self.downloads)), 2)
 
-    def test_two_empty_files_save_nothing(self):
+    def test_files_of_two_accounts_are_not_saved_as_one_export(self):
+        self._download("manga", text=_ap_file("manga", _ap_entry("Alpha", "read"), user="alice"))
+        self._download("anime", text=_ap_file("anime", user="bob"))
+
+        with self.assertRaisesRegex(ValueError, "manga from alice, anime from bob"):
+            self._run(answers=["y"])
+
+        self.assertEqual(self._folders(), [])
+        self.assertEqual(len(os.listdir(self.downloads)), 2)
+
+    def test_the_last_title_leaving_every_list_is_reported(self):
+        self._download("manga", _ap_entry("Alpha", "read"))
+        self._download("anime")
+        self._run(answers=["y"])
         self._download("manga")
         self._download("anime")
 
-        self.assertIn("nothing to export", self._run(answers=["y"]))
-        self.assertEqual(self._folders(), [])
+        self.assertRegex(self._run(answers=["y"]), r"Removed:\s+Alpha")
+        self.assertEqual(self._exported("Read"), [])
+
+    def test_a_browser_that_does_not_open_is_said_and_the_wait_goes_on(self):
+        self.browser_opens = False
+
+        text = self._run(while_waiting=[lambda: (self._download("manga", age=-1), self._download("anime", age=-1))])
+
+        self.assertIn("Open the address above yourself", text)
+        self.assertEqual(len(self._folders()), 1)
 
     def test_a_file_that_cannot_be_deleted_is_named_after_the_export(self):
         self._download("manga", _ap_entry("Alpha", "read"))

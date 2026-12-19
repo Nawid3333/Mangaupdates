@@ -83,8 +83,9 @@ PASSWORD = os.getenv("MU_PASSWORD", "")
 EXPORTS_DIR = os.path.join(BASE_DIR, "exports")
 AP_EXPORTS_DIR = os.path.join(BASE_DIR, "exports", "anime-planet")
 # Where your browser saves downloads: option 4 picks Anime-Planet's two export
-# files up here, and deletes them once they are exported.
-DOWNLOADS_DIR = os.path.join(os.path.expanduser("~"), "Downloads")
+# files up here, and deletes them once they are exported. DOWNLOADS_DIR in .env
+# names another folder.
+DOWNLOADS_DIR = os.path.expanduser(os.getenv("DOWNLOADS_DIR") or os.path.join("~", "Downloads"))
 LOGS_DIR = os.path.join(BASE_DIR, "logs")
 
 # Ensure directories exist

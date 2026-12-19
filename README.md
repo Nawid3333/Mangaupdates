@@ -186,9 +186,9 @@ Anime-Planet has no API and answers programs with a bot check, which this tool d
 2. Log in there if it asks you to, and export both your manga and your anime. The two files (`export-manga-<you>.json` and `export-anime-<you>.json`) go to your Downloads folder.
 3. Option 4 sees them arrive, saves your lists, shows what changed since the last export, and deletes the two files from Downloads.
 
-If both files are already in Downloads when you choose option 4, it shows their dates and asks whether to use them (y/n). Ctrl+C stops the waiting. If your browser saves somewhere else, change `DOWNLOADS_DIR` in `config/config.py`.
+If both files are already in Downloads when you choose option 4, it shows their dates and asks whether to use them (y/n). Ctrl+C stops the waiting. If your browser saves somewhere else, add `DOWNLOADS_DIR=<that folder>` to your `.env`.
 
-Anime-Planet's files name titles without an id or a link, so a title the site renames shows up once as removed and added. Everything the files do hold (status, rating, progress, dates) is kept in the export.
+Anime-Planet's files name titles without an id or a link, so a title the site renames shows up once as removed and added. So does every title in the first comparison with an export made before version 2.4, which still had ids. What the files hold about each title (status, rating, progress, dates) is kept in the export; their header (account name, export date, format version) is not.
 
 ## Project Structure
 
