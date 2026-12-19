@@ -172,7 +172,7 @@ def check_account(client: httpx.Client) -> tuple[list[Result], int | None]:
     try:
         token = main.login(client)
     except SystemExit:
-        return [Result("login", FAIL, "rejected: check the credential secrets, then the login endpoint")], None
+        return [Result("login", FAIL, "rejected: check the credentials in .env, then the login endpoint")], None
     except httpx.HTTPError as exc:
         return [http_failure("login", exc)], None
     client.headers["Authorization"] = f"Bearer {token}"

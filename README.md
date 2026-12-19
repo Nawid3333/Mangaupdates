@@ -257,10 +257,10 @@ yourself any time:
 python tests/site_check.py
 ```
 
-Without credentials it checks a series search and one series' details. With
-`MU_USERNAME` and `MU_PASSWORD` (read from your `.env` locally, or set as
-repository secrets for the workflow) it also logs in and reads the list index
-and one list page. It never changes anything, and its report holds no account details.
+On GitHub it uses no account and checks a series search and one series'
+details. Run locally with the credentials in your `.env`, it also logs in and
+reads the list index and one list page. It never changes anything, and its
+report holds no account details.
 
 ## Requirements
 
