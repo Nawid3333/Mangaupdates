@@ -1,8 +1,7 @@
-# Once a month, checks MangaUpdates' API and Anime-Planet for changes that
-# would break this tool: the series fields the related and finished checks
-# read and, when the secrets are set, the login, the list index, one list
-# page, and the Anime-Planet profile and list parsers. tests/site_check.py
-# documents each check; run it locally the same way.
+# Once a month, checks MangaUpdates' API for changes that would break this
+# tool: the series fields the related and finished checks read and, when the
+# secrets are set, the login, the list index and one list page.
+# tests/site_check.py documents each check; run it locally the same way.
 #
 # One issue labelled "site-check" tracks the result. A failing run opens it
 # (or comments on the open one), and the first passing run closes it. A run
@@ -12,7 +11,7 @@
 #
 # Credentials are optional. Without them only the public API is checked. To
 # add them: Settings > Secrets and variables > Actions > New repository
-# secret, for MU_USERNAME and MU_PASSWORD, and AP_USERNAME for Anime-Planet.
+# secret, for MU_USERNAME and MU_PASSWORD.
 # The report never includes a username, list names or titles.
 #
 # Scheduled workflows run from the default branch only, and GitHub pauses
@@ -70,7 +69,6 @@ jobs:
         env:
           MU_USERNAME: ${{ secrets.MU_USERNAME }}
           MU_PASSWORD: ${{ secrets.MU_PASSWORD }}
-          AP_USERNAME: ${{ secrets.AP_USERNAME }}
         run: |
           set +e
           python tests/site_check.py --report site-check.md

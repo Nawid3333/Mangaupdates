@@ -51,10 +51,6 @@ ENV_TEMPLATE = """# Mangaupdates Credentials
 # Fill in the values below. This file is never committed.
 MU_USERNAME=
 MU_PASSWORD=
-
-# Anime-Planet Username (Options 4 and 5)
-# Public list export uses your profile URL: https://www.anime-planet.com/users/{AP_USERNAME}
-AP_USERNAME=
 """
 
 
@@ -78,9 +74,6 @@ def ensure_env_file():
 USERNAME = os.getenv("MU_USERNAME", "")
 PASSWORD = os.getenv("MU_PASSWORD", "")
 
-# Anime-Planet
-AP_USERNAME = os.getenv("AP_USERNAME", "")
-
 # Paths. MangaUpdates and Anime-Planet get separate export trees: option 1
 # and option 4 share compare_exports/rotate_exports, and with one shared
 # folder every run diffed against whichever site ran last -- a MangaUpdates
@@ -89,9 +82,10 @@ AP_USERNAME = os.getenv("AP_USERNAME", "")
 # site's own tree keeps its diffs and MAX_EXPORTS rotation independent.
 EXPORTS_DIR = os.path.join(BASE_DIR, "exports")
 AP_EXPORTS_DIR = os.path.join(BASE_DIR, "exports", "anime-planet")
-# Option 5 reads Anime-Planet pages saved from a browser out of this folder.
-# Created when option 5 first runs, not here: most runs never use it.
-AP_IMPORT_DIR = os.path.join(BASE_DIR, "imports", "anime-planet")
+# Where your browser saves downloads: option 4 picks Anime-Planet's two export
+# files up here, and deletes them once they are exported. DOWNLOADS_DIR in .env
+# names another folder.
+DOWNLOADS_DIR = os.path.expanduser(os.getenv("DOWNLOADS_DIR") or os.path.join("~", "Downloads"))
 LOGS_DIR = os.path.join(BASE_DIR, "logs")
 
 # Ensure directories exist

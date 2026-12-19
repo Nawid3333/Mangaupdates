@@ -1,7 +1,7 @@
-"""The monthly live-site check, run against a fake MangaUpdates and Anime-Planet.
+"""The monthly live-site check, run against a fake MangaUpdates.
 
 The check can only earn trust by being right in both directions: silent on
-healthy sites, loud on each kind of change this tool depends on, and never
+a healthy site, loud on each kind of change this tool depends on, and never
 calling a blocked runner a broken site. Nothing here touches the network.
 """
 
@@ -27,26 +27,15 @@ from tests.site_check import FAIL, PASS, SKIPPED, UNREACHABLE  # noqa: E402
 USER = "SecretUser"
 LIST_TITLE = "My Secret List"
 API = "api.mangaupdates.com"
-AP = "www.anime-planet.com"
 
 SERIES = {"series_id": 123, "title": "Berserk", "related_series": [], "completed": False, "status": "42 Volumes"}
 LIST_ITEM = {"record": {"series": {"id": 123, "title": "Berserk", "url": "https://www.mangaupdates.com/series/x"}}}
 
-PROFILE = f"""<html><body><ul class="statList">
-<li class="status1"><a href="/users/{USER}/manga/read">
-<span class="slCount">1,204</span><span class="slLabel">Read</span></a></li>
-<li class="status2"><a href="/users/{USER}/manga/reading">
-<span class="slCount">0</span><span class="slLabel">Reading</span></a></li>
-</ul></body></html>"""
-AP_LIST = """<html><body><ul class="cardDeck cardGrid">
-<li data-type="manga" data-id="14"><a class="tooltip manga14" href="/manga/berserk">
-<h3 class="cardName">Berserk</h3></a></li>
-</ul></body></html>"""
 CHALLENGE = "<html><head><title>Just a moment...</title></head><body>cf-chl</body></html>"
 
 
 class FakeSites:
-    """MangaUpdates' API and Anime-Planet's pages, keyed by (method, host, path)."""
+    """MangaUpdates' API, keyed by (method, host, path)."""
 
     def __init__(self, overrides: dict | None = None):
         self.routes: dict[tuple[str, str, str], tuple[int, object]] = {
@@ -57,8 +46,6 @@ class FakeSites:
             ("POST", API, "/v1/lists/0/search"): (200, {"total_hits": 1, "results": [LIST_ITEM]}),
             ("POST", API, "/v1/lists/1/search"): (200, {"total_hits": 0, "results": []}),
             ("POST", API, "/v1/account/logout"): (200, {}),
-            ("GET", AP, f"/users/{USER}"): (200, PROFILE),
-            ("GET", AP, f"/users/{USER}/manga/read"): (200, AP_LIST),
         }
         self.routes.update(overrides or {})
         self.requests: list[tuple[str, str, str]] = []
@@ -74,7 +61,7 @@ class FakeSites:
         return httpx.Response(status, json=body)
 
 
-def run(sites: FakeSites, *, account: bool = False, anime_planet: bool = False) -> dict[str, site_check.Result]:
+def run(sites: FakeSites, *, account: bool = False) -> dict[str, site_check.Result]:
     transport = httpx.MockTransport(sites)
     real_client = httpx.Client
 
@@ -87,7 +74,6 @@ def run(sites: FakeSites, *, account: bool = False, anime_planet: bool = False) 
         mock.patch.object(httpx, "Client", RoutedClient),
         mock.patch.object(mu, "USERNAME", USER if account else ""),
         mock.patch.object(mu, "PASSWORD", "pw" if account else ""),
-        mock.patch.object(mu, "AP_USERNAME", USER if anime_planet else ""),
         mock.patch.object(mu.time, "sleep"),
     ):
         results = site_check.run_checks()
@@ -109,12 +95,12 @@ class HealthySitesTests(unittest.TestCase):
         results = run(FakeSites())
         self.assertEqual(
             statuses(results),
-            {"API search": PASS, "series details": PASS, "login": SKIPPED, "Anime-Planet profile": SKIPPED},
+            {"API search": PASS, "series details": PASS, "login": SKIPPED},
         )
         self.assertEqual(site_check.exit_code(list(results.values())), 0)
 
     def test_with_credentials_every_check_passes(self):
-        results = run(FakeSites(), account=True, anime_planet=True)
+        results = run(FakeSites(), account=True)
         self.assertEqual(
             statuses(results),
             {
@@ -123,18 +109,16 @@ class HealthySitesTests(unittest.TestCase):
                 "login": PASS,
                 "list index": PASS,
                 "list page": PASS,
-                "Anime-Planet profile": PASS,
-                "Anime-Planet list": PASS,
             },
         )
 
     def test_the_session_is_logged_out(self):
         sites = FakeSites()
-        run(sites, account=True, anime_planet=True)
+        run(sites, account=True)
         self.assertIn(("POST", API, "/v1/account/logout"), sites.requests)
 
     def test_the_report_never_carries_the_username_or_list_names(self):
-        results = run(FakeSites(), account=True, anime_planet=True)
+        results = run(FakeSites(), account=True)
         report = site_check.render(list(results.values()), date(2026, 10, 3))
         self.assertNotIn(USER, report)
         self.assertNotIn(LIST_TITLE, report)
@@ -187,32 +171,6 @@ class ApiChangeTests(unittest.TestCase):
         results = run(FakeSites({("POST", API, "/v1/lists/0/search"): (200, page)}), account=True)
         self.assert_only_failure(results, "list page")
 
-    def test_a_profile_without_list_counts(self):
-        results = run(
-            FakeSites({("GET", AP, f"/users/{USER}"): (200, "<html><body></body></html>")}), anime_planet=True
-        )
-        self.assert_only_failure(results, "Anime-Planet profile")
-
-    def test_a_list_page_without_cards(self):
-        page = "<html><body><div class='entries'></div></body></html>"
-        results = run(FakeSites({("GET", AP, f"/users/{USER}/manga/read"): (200, page)}), anime_planet=True)
-        self.assert_only_failure(results, "Anime-Planet list")
-
-    def test_cards_that_lost_their_links(self):
-        page = AP_LIST.replace('class="tooltip manga14"', 'class="card-link"')
-        results = run(FakeSites({("GET", AP, f"/users/{USER}/manga/read"): (200, page)}), anime_planet=True)
-        self.assert_only_failure(results, "Anime-Planet list")
-
-
-class MalformedLinkTests(unittest.TestCase):
-    def test_a_card_link_urllib_cannot_parse_does_not_crash_the_report(self):
-        """urljoin raises ValueError for "http://[x"; uncaught, it replaced the
-        whole report, MangaUpdates results included, with a crash report."""
-        page = AP_LIST.replace('href="/manga/berserk"', 'href="http://[x"')
-        results = run(FakeSites({("GET", AP, f"/users/{USER}/manga/read"): (200, page)}), anime_planet=True)
-        self.assertEqual(results["API search"].status, PASS)
-        self.assertEqual(results["Anime-Planet list"].status, PASS)
-
 
 class ProbeTests(unittest.TestCase):
     def test_a_search_without_a_series_id_falls_back_to_the_lists(self):
@@ -232,14 +190,16 @@ class UnreachableTests(unittest.TestCase):
         self.assertEqual(results["API search"].status, UNREACHABLE)
         self.assertEqual(site_check.exit_code(list(results.values())), 2)
 
-    def test_a_bot_check_on_anime_planet_is_unreachable(self):
-        results = run(FakeSites({("GET", AP, f"/users/{USER}"): (403, CHALLENGE)}), anime_planet=True)
-        self.assertEqual(results["Anime-Planet profile"].status, UNREACHABLE)
-        self.assertIn("bot check", results["Anime-Planet profile"].detail)
+    def test_a_bot_check_is_unreachable_and_named(self):
+        for status, body in ((403, CHALLENGE), (200, CHALLENGE)):
+            with self.subTest(status):
+                results = run(FakeSites({("POST", API, "/v1/series/search"): (status, body)}))
+                self.assertEqual(results["API search"].status, UNREACHABLE)
+                self.assertRegex(results["API search"].detail, "bot.check")
 
-    def test_a_bot_check_on_an_anime_planet_list_is_unreachable(self):
-        results = run(FakeSites({("GET", AP, f"/users/{USER}/manga/read"): (403, CHALLENGE)}), anime_planet=True)
-        self.assertEqual(results["Anime-Planet list"].status, UNREACHABLE)
+    def test_cloudflares_header_alone_marks_a_bot_check(self):
+        self.assertTrue(site_check.is_bot_check(httpx.Response(403, headers={"cf-mitigated": "challenge"}, text="")))
+        self.assertFalse(site_check.is_bot_check(httpx.Response(403, text="Forbidden")))
 
 
 class MainTests(unittest.TestCase):

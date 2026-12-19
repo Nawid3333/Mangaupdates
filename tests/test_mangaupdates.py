@@ -43,6 +43,12 @@ def _rec(sid: int, title: str) -> dict:
     return {"record": {"series": {"id": sid, "title": title}}}
 
 
+def _read_back(folder: str) -> tuple[dict[str, list[dict]], set[str]]:
+    """Read an export folder back through its own manifest."""
+    manifest = mu._read_manifest(folder) or {}
+    return mu._load_prev_exports(folder, {key: entry.file for key, entry in manifest.items()})
+
+
 class TempExportsCase(unittest.TestCase):
     def setUp(self) -> None:
         self.dir = tempfile.TemporaryDirectory()
@@ -116,7 +122,7 @@ class TestSanitizeFilename(unittest.TestCase):
         self.assertLessEqual(len(name), 100)
 
 
-# ==================== export_filenames / load_manifest ====================
+# ==================== export_filenames / manifest ====================
 class TestExportFilenames(unittest.TestCase):
     def test_collision_gets_deduplicated(self):
         mapping = mu.export_filenames(["Sci-Fi/Fantasy", "Sci-Fi_Fantasy"])
@@ -138,27 +144,26 @@ class TestExportFilenames(unittest.TestCase):
         self.assertEqual(len(names), len({n.lower() for n in names}), "must be distinct case-insensitively too")
 
 
-class TestLoadManifest(TempExportsCase):
-    def test_falls_back_to_recompute_when_no_manifest_file(self):
-        os.makedirs(os.path.join(self.dir.name, "folder"))
-        result = mu.load_manifest(os.path.join(self.dir.name, "folder"), ["Reading"])
-        self.assertEqual(result, {"Reading": "Reading"})
+class TestReadManifest(TempExportsCase):
+    """No usable manifest is None; compare_exports then goes by the file names."""
 
-    def test_prefers_the_stored_manifest_over_recomputing(self):
+    def _folder(self, manifest=None):
         folder = os.path.join(self.dir.name, "folder")
         os.makedirs(folder)
-        with open(os.path.join(folder, mu.MANIFEST_NAME), "w", encoding="utf-8") as f:
-            json.dump({"Reading": "Reading_custom"}, f)
-        result = mu.load_manifest(folder, ["Reading"])
-        self.assertEqual(result, {"Reading": "Reading_custom"})
+        if manifest is not None:
+            with open(os.path.join(folder, mu.MANIFEST_NAME), "w", encoding="utf-8") as f:
+                f.write(manifest)
+        return folder
 
-    def test_corrupt_manifest_falls_back_gracefully(self):
-        folder = os.path.join(self.dir.name, "folder")
-        os.makedirs(folder)
-        with open(os.path.join(folder, mu.MANIFEST_NAME), "w", encoding="utf-8") as f:
-            f.write("{not valid json")
-        result = mu.load_manifest(folder, ["Reading"])
-        self.assertEqual(result, {"Reading": "Reading"})
+    def test_a_folder_without_a_manifest_has_none(self):
+        self.assertIsNone(mu._read_manifest(self._folder()))
+
+    def test_a_corrupt_manifest_counts_as_none(self):
+        self.assertIsNone(mu._read_manifest(self._folder("{not valid json")))
+
+    def test_the_first_manifests_mapped_a_title_to_a_file_name(self):
+        manifest = mu._read_manifest(self._folder('{"Reading": "Reading_custom"}'))
+        self.assertEqual(manifest, {"Reading": ("Reading_custom", None, "Reading")})
 
 
 # ==================== the filename-collision regression ====================
@@ -172,7 +177,7 @@ class TestFilenameCollisionRegression(TempExportsCase):
         exports = {a: [_rec(1, "AAA")], b: [_rec(2, "BBB")]}
         folder = mu.save_exports(exports)
 
-        loaded, unreadable = mu._load_prev_exports(folder, mu.load_manifest(folder, list(exports.keys())))
+        loaded, unreadable = _read_back(folder)
         self.assertEqual(unreadable, set())
         self.assertEqual(mu.get_series_ids(loaded[a]), {1: "AAA"})
         self.assertEqual(mu.get_series_ids(loaded[b]), {2: "BBB"})
@@ -193,7 +198,7 @@ class TestFilenameCollisionRegression(TempExportsCase):
         exports = {a: [_rec(1, "AAA")], b: [_rec(2, "BBB")]}
         folder = mu.save_exports(exports)
 
-        loaded, unreadable = mu._load_prev_exports(folder, mu.load_manifest(folder, list(exports.keys())))
+        loaded, unreadable = _read_back(folder)
         self.assertEqual(unreadable, set())
         self.assertEqual(mu.get_series_ids(loaded[a]), {1: "AAA"})
         self.assertEqual(mu.get_series_ids(loaded[b]), {2: "BBB"})
@@ -205,7 +210,7 @@ class TestFilenameCollisionRegression(TempExportsCase):
         exports = {"_manifest": [_rec(1, "AAA")], "_MANIFEST": [_rec(2, "BBB")]}
         folder = mu.save_exports(exports)
 
-        loaded, unreadable = mu._load_prev_exports(folder, mu.load_manifest(folder, list(exports.keys())))
+        loaded, unreadable = _read_back(folder)
         self.assertEqual(unreadable, set())
         self.assertEqual(mu.get_series_ids(loaded["_manifest"]), {1: "AAA"})
         self.assertEqual(mu.get_series_ids(loaded["_MANIFEST"]), {2: "BBB"})
@@ -213,7 +218,7 @@ class TestFilenameCollisionRegression(TempExportsCase):
     def test_a_title_with_a_control_character_saves(self):
         exports = {"Tab\there": [_rec(1, "AAA")]}
         folder = mu.save_exports(exports)
-        loaded, _unreadable = mu._load_prev_exports(folder, mu.load_manifest(folder, list(exports.keys())))
+        loaded, _unreadable = _read_back(folder)
         self.assertEqual(mu.get_series_ids(loaded["Tab\there"]), {1: "AAA"})
 
     def test_manifest_less_folder_from_before_this_fix_still_compares(self):
@@ -805,7 +810,6 @@ class TestListIdentity(TempExportsCase):
         with open(os.path.join(folder, mu.MANIFEST_NAME), "w", encoding="utf-8") as f:
             json.dump({"Reading": 5}, f)
         self.assertIsNone(mu._read_manifest(folder))
-        self.assertEqual(mu.load_manifest(folder, ["Reading"]), {"Reading": "Reading"})
 
 
 # ==================== error paths ====================
@@ -1457,7 +1461,7 @@ class TestMenuPrompt(unittest.TestCase):
             mu.main()
         self.assertEqual(ran, [])
         bye.assert_called_once()
-        self.assertIn("type a number between 0 and 5", out.getvalue())
+        self.assertIn("type a number between 0 and 4", out.getvalue())
 
 
 # ==================== export folder handling ====================
@@ -1526,7 +1530,7 @@ class TestUnreadablePreviousExport(TempExportsCase):
 
     def test_load_prev_exports_reports_it_as_unreadable_not_as_empty(self):
         prev = self._write_corrupt_previous()
-        loaded, unreadable = mu._load_prev_exports(prev, mu.load_manifest(prev, ["Reading List"]))
+        loaded, unreadable = _read_back(prev)
         self.assertEqual(unreadable, {"Reading List"})
         self.assertNotIn("Reading List", loaded, "an unreadable file must not masquerade as an empty list")
 
@@ -1929,1204 +1933,286 @@ class TestPageRange(unittest.TestCase):
         self.assertEqual(len(pages), mu.MAX_LIST_PAGES - 1)
 
 
-# ==================== Anime-Planet parsing ====================
-# The fixtures below mirror the markup the live site sends (verified against
-# www.anime-planet.com in September 2026): one statList per profile section
-# with slCount/slLabel spans inside the anchor, and cardDeck cards whose
-# tooltip anchor carries only "tooltip manga<N>" as its class.
-
-AP_PROFILE_HTML = """
-<html><body>
-<ul class="statList">
-  <li class="status1">
-    <a href="/users/nawid3333/manga/read"><span class="slCount">0</span><span class="slLabel">read</span></a>
-  </li>
-  <li class="status2">
-    <a href="/users/nawid3333/manga/reading"><span class="slCount">2</span><span class="slLabel">reading</span></a>
-  </li>
-  <li class="status4">
-    <a href="/users/nawid3333/manga/wanttoread">
-      <span class="slCount">1,234</span><span class="slLabel">want to read</span>
-    </a>
-  </li>
-  <li class="status5">
-    <a href="/users/nawid3333/manga/stalled"><span class="slCount">3</span><span class="slLabel">stalled</span></a>
-  </li>
-</ul>
-<ul class="statList">
-  <li class="status1">
-    <a href="/users/nawid3333/anime/watched"><span class="slCount">7</span><span class="slLabel">watched</span></a>
-  </li>
-</ul>
-</body></html>
-"""
-
-
-class TestAnimePlanetProfileParsing(unittest.TestCase):
-    def test_every_list_is_returned_including_empty_ones(self):
-        """Empty lists used to be dropped here, so a list emptied since the
-        last run vanished from the export and was reported as removed."""
-        infos = mu._ap_parse_profile_list_counts(AP_PROFILE_HTML)
-        keys = [key for key, _href, _label, _count in infos]
-        self.assertEqual(
-            keys,
-            ["manga/read", "manga/reading", "manga/wanttoread", "manga/stalled", "anime/watched"],
-            "the count-0 list must be kept, and both sections must be read",
-        )
-        counts = {key: count for key, _href, _label, count in infos}
-        self.assertEqual(counts["manga/read"], 0)
-
-    def test_counts_are_returned_as_integers(self):
-        infos = mu._ap_parse_profile_list_counts(AP_PROFILE_HTML)
-        counts = {key: count for key, _href, _label, count in infos}
-        self.assertEqual(counts["manga/reading"], 2)
-        self.assertEqual(counts["anime/watched"], 7)
-
-    def test_comma_formatted_counts_are_understood(self):
-        """The site formats thousands with a comma; int('1,234') raises."""
-        infos = mu._ap_parse_profile_list_counts(AP_PROFILE_HTML)
-        counts = {key: count for key, _href, _label, count in infos}
-        self.assertEqual(counts["manga/wanttoread"], 1234)
-
-    def test_labels_are_mapped_through_ap_list_types(self):
-        infos = mu._ap_parse_profile_list_counts(AP_PROFILE_HTML)
-        labels = {key: label for key, _href, label, _count in infos}
-        self.assertEqual(labels["manga/wanttoread"], "Want to Read")
-        self.assertEqual(labels["anime/watched"], "Watched")
-
-    def test_every_list_section_of_the_profile_is_read(self):
-        """The profile carries one statList per section; only the first used
-        to be parsed, so every anime list of an account with both was
-        silently dropped."""
-        infos = mu._ap_parse_profile_list_counts(AP_PROFILE_HTML)
-        self.assertTrue(any(key.startswith("anime/") for key, _h, _l, _c in infos))
-
-    def test_an_unknown_list_url_keeps_a_derived_label(self):
-        html = """
-        <ul class="statList">
-          <li class="status9">
-            <a href="/users/nawid3333/manga/new-list-kind">
-              <span class="slCount">4</span><span class="slLabel">new kind</span>
-            </a>
-          </li>
-        </ul>
-        """
-        infos = mu._ap_parse_profile_list_counts(html)
-        self.assertEqual(len(infos), 1)
-        key, href, label, count = infos[0]
-        self.assertEqual(key, "manga/new-list-kind")
-        self.assertEqual(href, "/users/nawid3333/manga/new-list-kind")
-        self.assertEqual(label, "Manga New List Kind")
-        self.assertEqual(count, 4)
-
-    def test_an_unreadable_list_entry_stops_the_parse_instead_of_being_skipped(self):
-        """Each of these used to be skipped without a word, so that list was
-        left out of the export and the next comparison reported it, and every
-        title in it, as removed. It must stop the run instead -- the same rule
-        fetch_lists applies to a malformed MangaUpdates list index."""
-        good = (
-            '<li class="status4"><a href="/users/nawid3333/manga/dropped">'
-            '<span class="slCount">1</span><span class="slLabel">dropped</span></a></li>'
-        )
-        broken = {
-            "unreadable count": '<li class="status1"><a href="/users/nawid3333/manga/read">'
-            '<span class="slCount">nope</span><span class="slLabel">read</span></a></li>',
-            "no count": '<li class="status2"><a href="/users/nawid3333/manga/reading">'
-            '<span class="slLabel">no count</span></a></li>',
-            "no link": '<li class="status3"><span class="slCount">9</span></li>',
-            "empty link": '<li class="status3"><a href=""><span class="slCount">9</span></a></li>',
-        }
-        for name, item in broken.items():
-            with self.subTest(name), self.assertRaises(ValueError) as caught:
-                mu._ap_parse_profile_list_counts(f'<ul class="statList">{item}{good}</ul>')
-            self.assertIn("Nothing was saved", str(caught.exception))
-
-    def test_a_missing_label_span_does_not_matter(self):
-        """The label comes from AP_LIST_TYPES or the URL, never the page, so a
-        list whose label span is gone is still read rather than dropped."""
-        html = """
-        <ul class="statList">
-          <li class="status1"><a href="/users/nawid3333/manga/read"><span class="slCount">4</span></a></li>
-        </ul>
-        """
-        self.assertEqual(
-            mu._ap_parse_profile_list_counts(html),
-            [("manga/read", "/users/nawid3333/manga/read", "Read", 4)],
-        )
-
-    def test_an_item_with_a_zero_count_is_kept_as_an_empty_list(self):
-        html = """
-        <ul class="statList">
-          <li class="status1">
-            <a href="/users/nawid3333/manga/read"><span class="slCount">0</span><span class="slLabel">read</span></a>
-          </li>
-        </ul>
-        """
-        self.assertEqual(
-            mu._ap_parse_profile_list_counts(html),
-            [("manga/read", "/users/nawid3333/manga/read", "Read", 0)],
-        )
-
-    def test_empty_or_unrecognisable_pages_yield_no_lists(self):
-        self.assertEqual(mu._ap_parse_profile_list_counts(""), [])
-        self.assertEqual(mu._ap_parse_profile_list_counts("   "), [])
-        self.assertEqual(mu._ap_parse_profile_list_counts("<p>no lists here</p>"), [])
-
-
-def _ap_card(entry_id: int, title: str, href: str = "/manga/example", cls="tooltip mangaX", data_type="manga") -> str:
-    return f"""
-    <li data-type="{data_type}" data-id="{entry_id}" class="card">
-      <a class="{cls}" href="{href}">
-        <h3 class='cardName'>{title}</h3>
-      </a>
-    </li>
-    """
-
-
-class TestAnimePlanetListEntryParsing(unittest.TestCase):
-    def _entries(self, *cards: str) -> list[dict]:
-        return mu._ap_parse_list_entries(f'<ul class="cardDeck cardGrid">{"".join(cards)}</ul>')
-
-    def test_entries_are_shaped_like_mangaupdates_items(self):
-        """The whole point of the shape: every helper built for option 1 --
-        get_series_ids, compare_exports, save_exports -- works on these
-        entries unchanged."""
-        entries = self._entries(_ap_card(91756, "Some Manga", "/manga/some-manga"))
-        self.assertEqual(mu.get_series_ids(entries), {91756: "Some Manga"})
-
-    def test_relative_urls_get_the_site_prefix(self):
-        entries = self._entries(_ap_card(1, "Some Manga", "/manga/some-manga"))
-        self.assertEqual(entries[0]["record"]["series"]["url"], "https://www.anime-planet.com/manga/some-manga")
-
-    def test_absolute_urls_are_kept_as_they_came(self):
-        entries = self._entries(_ap_card(1, "Some Manga", "https://www.anime-planet.com/manga/x"))
-        self.assertEqual(entries[0]["record"]["series"]["url"], "https://www.anime-planet.com/manga/x")
-
-    def test_the_tooltip_class_is_matched_even_without_a_pl0_class(self):
-        """The live cards carry only 'tooltip manga<N>'; demanding 'pl0' too
-        used to miss every link and export every URL as an empty string."""
-        entries = self._entries(_ap_card(2, "Real Class", "/manga/real-class"))
-        self.assertEqual(entries[0]["record"]["series"]["url"], "https://www.anime-planet.com/manga/real-class")
-
-    def test_titles_are_unescaped_and_whitespace_collapsed_by_the_parser(self):
-        entries = self._entries(_ap_card(3, "Attack &amp;   Titans", "/manga/a"))
-        self.assertEqual(entries[0]["record"]["series"]["title"], "Attack &   Titans")
-
-    def test_cards_without_a_usable_title_are_skipped(self):
-        entry = '<li data-type="manga" data-id="4" class="card"><a class="tooltip" href="/manga/x"></a></li>'
-        self.assertEqual(self._entries(entry), [])
-
-    def test_cards_with_a_non_numeric_id_are_skipped(self):
-        entry = (
-            '<li data-type="manga" data-id="abc" class="card">'
-            '<a class="tooltip" href="/manga/x"><h3 class=\'cardName\'>T</h3></a></li>'
-        )
-        self.assertEqual(self._entries(entry), [])
-
-    def test_cards_are_read_from_every_carddeck_on_the_page(self):
-        html = f"""
-        <ul class="cardDeck cardGrid">{_ap_card(1, "A", "/manga/a")}</ul>
-        <ul class="cardDeck cardGrid">{_ap_card(2, "B", "/manga/b")}</ul>
-        """
-        self.assertEqual(len(mu._ap_parse_list_entries(html)), 2)
-
-    def test_cards_without_data_attributes_are_skipped(self):
-        entry = '<li class="card"><a class="tooltip" href="/manga/x"><h3 class=\'cardName\'>T</h3></a></li>'
-        self.assertEqual(self._entries(entry), [])
-
-    def test_a_page_without_cards_yields_no_entries(self):
-        self.assertEqual(mu._ap_parse_list_entries("<p>nothing here</p>"), [])
-        self.assertEqual(mu._ap_parse_list_entries(""), [])
-
-    def test_manga_and_anime_cards_sharing_a_raw_id_do_not_collide(self):
-        """Anime-Planet numbers manga and anime from separate sequences --
-        confirmed live: manga "Berserk" is id 14, anime "Berserk" is id 61.
-        Without disambiguation, an unrelated manga and anime that happen to
-        share a raw id would merge into one entry everywhere ids are used as
-        dict keys (get_series_ids, compare_exports' movement scan), reading
-        as a title that impossibly "moved" from a manga list to an anime
-        one."""
-        manga_entries = self._entries(_ap_card(500, "Some Manga", "/manga/x", data_type="manga"))
-        anime_entries = self._entries(_ap_card(500, "Some Anime", "/anime/y", data_type="anime"))
-
-        manga_id = manga_entries[0]["record"]["series"]["id"]
-        anime_id = anime_entries[0]["record"]["series"]["id"]
-
-        self.assertNotEqual(manga_id, anime_id, "same raw id from the two content types must not collide")
-        self.assertEqual(manga_id, 500, "a manga id must still export as the real site id")
-
-    def test_anime_card_url_and_title_are_unaffected_by_the_id_offset(self):
-        entries = self._entries(_ap_card(7, "Some Anime", "/anime/some-anime", data_type="anime"))
-        series = entries[0]["record"]["series"]
-        self.assertEqual(series["title"], "Some Anime")
-        self.assertEqual(series["url"], "https://www.anime-planet.com/anime/some-anime")
-
-
-class _FakeApApiResponse:
-    """Stands in for httpx.Response with a .text body and status checking."""
-
-    def __init__(self, status_code: int, text: str, headers: dict[str, str] | None = None) -> None:
-        self.status_code = status_code
-        self.text = text
-        self.headers = httpx.Headers(headers or {})
-        self.request = httpx.Request("GET", "https://www.anime-planet.com/")
-
-    def raise_for_status(self):
-        if self.status_code >= 400:
-            raise httpx.HTTPStatusError(
-                f"error {self.status_code}", request=self.request, response=cast(httpx.Response, self)
-            )
-        return self
-
-
-class _ApFakeClient:
-    """Stands in for _AnimePlanetClient, scripted per (list_type, page).
-
-    `spec` maps list_type -> {page: html}. A page missing from the spec
-    returns a 404, exercising the raise_for_status path.
-    """
-
-    def __init__(self, spec: dict[str, dict[int, str]]) -> None:
-        self.spec = spec
-        self.calls: list[tuple[str, int]] = []
-
-    def get(self, path, params=None):  # noqa: ARG002
-        parts = path.split("/")
-        # /users/<name>/<list_type...>
-        list_type = "/".join(parts[3:])
-        page = (params or {}).get("page", 1)
-        self.calls.append((list_type, page))
-        pages = self.spec.get(list_type, {})
-        status = 200 if page in pages else 404
-        return _FakeApApiResponse(status, pages.get(page, ""))
-
-    def close(self) -> None:
-        pass
-
-
-def _ap_page(*cards: str) -> str:
-    return f'<ul class="cardDeck cardGrid">{"".join(cards)}</ul>'
-
-
-def _ap_cards(first_id: int, count: int, data_type: str = "manga") -> list[str]:
-    return [
-        _ap_card(i, f"Title {i}", f"/{data_type}/t{i}", data_type=data_type) for i in range(first_id, first_id + count)
-    ]
-
-
-def _small_ap_pages():
-    """Let pages of a card or two stand for a real page in the paging tests.
-
-    _ap_fetch_all_list_entries only trusts page 1's length as the site's page
-    size when it is at least the site's own default (35); below that it reads
-    as a broken page. Lowering that floor keeps the paging tests small.
-    """
-    return patch.object(mu, "_AP_SITE_PER_PAGE", 1)
-
-
-def _as_ap_client(fake) -> mu._AnimePlanetClient:
-    """Hand a scripted fake to code annotated with the real client class."""
-    return cast(mu._AnimePlanetClient, fake)
-
-
-class TestAnimePlanetFetchAllListEntries(unittest.TestCase):
-    def test_all_entries_of_a_single_page_list_come_back_in_card_order(self):
-        html = f'<ul class="cardDeck cardGrid">{_ap_card(3, "C", "/manga/c")}{_ap_card(1, "A", "/manga/a")}</ul>'
-        client = _ApFakeClient({"manga/reading": {1: html}})
-
-        entries = mu._ap_fetch_all_list_entries(_as_ap_client(client), "u", "manga/reading", 2)
-
-        self.assertEqual(mu.get_series_ids(entries), {3: "C", 1: "A"})
-
-    def test_pages_are_joined_in_page_order_not_completion_order(self):
-        """The export's item order used to depend on which request finished
-        first, so a large list's diff read as every item moved. Pages must
-        be concatenated 1..N whatever the completion order."""
-        spec = {
-            "manga/reading": {
-                1: f'<ul class="cardDeck cardGrid">{_ap_card(1, "P1A")}{_ap_card(2, "P1B")}</ul>',
-                2: f'<ul class="cardDeck cardGrid">{_ap_card(3, "P2A")}{_ap_card(4, "P2B")}</ul>',
-            }
-        }
-        client = _ApFakeClient(spec)
-
-        # Four reported items at two per page span two pages.
-        with _small_ap_pages():
-            entries = mu._ap_fetch_all_list_entries(_as_ap_client(client), "u", "manga/reading", 4)
-
-        self.assertEqual([e["record"]["series"]["id"] for e in entries], [1, 2, 3, 4])
-
-    def test_every_page_is_fetched_when_the_count_spans_pages(self):
-        spec = {
-            "manga/reading": {
-                1: _ap_page(*_ap_cards(1, 2)),
-                2: _ap_page(*_ap_cards(3, 2)),
-                3: _ap_page(*_ap_cards(5, 1)),
-            }
-        }
-        client = _ApFakeClient(spec)
-
-        with _small_ap_pages():
-            entries = mu._ap_fetch_all_list_entries(_as_ap_client(client), "u", "manga/reading", 5)
-
-        self.assertEqual(len(entries), 5)
-        self.assertEqual(sorted(client.calls), [("manga/reading", 1), ("manga/reading", 2), ("manga/reading", 3)])
-
-    def test_pages_are_sized_from_what_the_site_actually_serves(self):
-        """The page count used to come from the 560 asked for. A site serving
-        its own default of 35 left everything past page 1 out, and the short
-        list was saved -- the next diff reported the rest as removed."""
-        cards = _ap_cards(1, 80)
-        spec = {"manga/reading": {1: _ap_page(*cards[:35]), 2: _ap_page(*cards[35:70]), 3: _ap_page(*cards[70:])}}
-        client = _ApFakeClient(spec)
-
-        entries = mu._ap_fetch_all_list_entries(_as_ap_client(client), "u", "manga/reading", 80)
-
-        self.assertEqual(len(entries), 80)
-        self.assertEqual(sorted(page for _lt, page in client.calls), [1, 2, 3])
-
-    def test_a_short_list_is_never_returned_as_complete(self):
-        """The profile says 3, the page holds 1: this used to log a warning
-        and save the short list, and the next run reported two removals."""
-        client = _ApFakeClient({"manga/reading": {1: _ap_page(*_ap_cards(1, 1))}})
-
-        with self.assertRaises(ValueError) as caught:
-            mu._ap_fetch_all_list_entries(_as_ap_client(client), "u", "manga/reading", 3, "Reading")
-
-        message = str(caught.exception)
-        self.assertIn("incomplete", message.lower())
-        self.assertIn("'Reading'", message)
-        self.assertIn("1 of 3", message)
-
-    def test_a_page_that_parses_to_nothing_is_not_paged_through(self):
-        """A bot-check or private-list page answers 200 with no cards. It is
-        not a page size to plan from, so nothing more is fetched before the
-        run stops."""
-        client = _ApFakeClient({"manga/reading": {1: "<html><body>Just a moment...</body></html>"}})
-
-        with self.assertRaises(ValueError):
-            mu._ap_fetch_all_list_entries(_as_ap_client(client), "u", "manga/reading", 1201)
-
-        self.assertEqual(client.calls, [("manga/reading", 1)])
-
-    def test_a_repeated_page_does_not_count_twice(self):
-        """A page past the real end can come back as a copy of page 1; its
-        cards must not make a short list add up to the profile's count."""
-        page = _ap_page(*_ap_cards(1, 2))
-        client = _ApFakeClient({"manga/reading": {1: page, 2: page}})
-
-        with _small_ap_pages(), self.assertRaises(ValueError) as caught:
-            mu._ap_fetch_all_list_entries(_as_ap_client(client), "u", "manga/reading", 4)
-
-        self.assertIn("2 of 4", str(caught.exception))
-
-    def test_pages_are_fetched_in_parallel_not_one_after_another(self):
-        """The two-page fetch must actually use its worker pool; with the
-        pages scripted to sleep briefly, a serial fetch takes 2x the sleep
-        and this assertion (Option 1's overlap probe, reused) catches it."""
-        import time as _time
-
-        intervals = []
-        _lock = threading.Lock()
-
-        class TimedPage(_ApFakeClient):
-            def get(self, path, params=None):  # noqa: ARG002
-                start = _time.perf_counter()
-                _time.sleep(0.05)
-                with _lock:
-                    intervals.append((start, _time.perf_counter()))
-                return super().get(path, params)
-
-        # Page 1 goes alone -- its length is the page size -- so the overlap
-        # to look for is among the pages after it.
-        spec = {"manga/reading": {page: _ap_page(*_ap_cards(page, 1)) for page in (1, 2, 3)}}
-
-        with patch.object(mu, "LIST_PAGE_WORKERS", 4), _small_ap_pages():
-            mu._ap_fetch_all_list_entries(_as_ap_client(TimedPage(spec)), "u", "manga/reading", 3)
-
-        self.assertGreaterEqual(_peak_overlap(intervals), 2, "pages 2 and 3 were fetched one after another")
-
-    def test_a_failing_page_aborts_rather_than_exporting_a_short_list(self):
-        class BrokenPage(_ApFakeClient):
-            def get(self, path, params=None):  # noqa: ARG002
-                resp = super().get(path, params)
-                resp.raise_for_status()
-                return resp
-
-        client = BrokenPage({"manga/reading": {1: _ap_page(*_ap_cards(1, 2))}})  # pages 2 and 3 -> 404
-
-        with _small_ap_pages(), self.assertRaises(httpx.HTTPStatusError):
-            mu._ap_fetch_all_list_entries(_as_ap_client(client), "u", "manga/reading", 6)
-
-    def test_zero_and_negative_counts_fetch_nothing(self):
-        client = _ApFakeClient({})
-        self.assertEqual(mu._ap_fetch_all_list_entries(_as_ap_client(client), "u", "manga/reading", 0), [])
-        self.assertEqual(mu._ap_fetch_all_list_entries(_as_ap_client(client), "u", "manga/reading", -5), [])
-        self.assertEqual(client.calls, [])
-
-
-class TestAnimePlanetExportAllLists(unittest.TestCase):
-    def test_manga_and_anime_stalled_lists_do_not_overwrite_each_other(self):
-        """manga/stalled and anime/stalled used to share the label "Stalled",
-        so exports[label] = items let whichever list was read second silently
-        overwrite the first with no warning -- a live data-loss bug, not a
-        hypothetical one. AP_LIST_TYPES now gives them distinct labels; this
-        pins that down end to end through _ap_export_all_lists rather than
-        just at the label-mapping layer."""
-        profile_html = """
-        <ul class="statList">
-          <li class="status1">
-            <a href="/users/u/manga/stalled"><span class="slCount">1</span><span class="slLabel">stalled</span></a>
-          </li>
-        </ul>
-        <ul class="statList">
-          <li class="status1">
-            <a href="/users/u/anime/stalled"><span class="slCount">1</span><span class="slLabel">stalled</span></a>
-          </li>
-        </ul>
-        """
-        spec = {
-            "": {1: profile_html},
-            "manga/stalled": {1: f'<ul class="cardDeck cardGrid">{_ap_card(1, "Manga Series")}</ul>'},
-            "anime/stalled": {
-                1: f'<ul class="cardDeck cardGrid">{_ap_card(2, "Anime Series", "/anime/x", data_type="anime")}</ul>'
-            },
-        }
-        client = _ApFakeClient(spec)
-
-        exports = mu._ap_export_all_lists(_as_ap_client(client), "u")
-
-        self.assertEqual(set(exports.keys()), {"Manga Stalled", "Anime Stalled"})
-        self.assertEqual(mu.get_series_ids(exports["Manga Stalled"]), {1: "Manga Series"})
-        self.assertEqual(mu.get_series_ids(exports["Anime Stalled"]), {2 + mu._AP_ANIME_ID_OFFSET: "Anime Series"})
-
-    def test_a_residual_label_collision_is_kept_apart_not_overwritten(self):
-        """Belt-and-suspenders for the same failure mode: even if two
-        list_types ever again produced the same label (a future site change,
-        or two unrecognised URLs deriving the same text), the dedup guard
-        must keep both rather than silently dropping one -- the same
-        protection export_all_lists already has for MangaUpdates' own
-        duplicate-title case."""
-        profile_html = """
-        <ul class="statList">
-          <li class="status1">
-            <a href="/users/u/manga/one"><span class="slCount">1</span><span class="slLabel">dup</span></a>
-          </li>
-          <li class="status2">
-            <a href="/users/u/manga/two"><span class="slCount">1</span><span class="slLabel">dup</span></a>
-          </li>
-        </ul>
-        """
-        spec = {
-            "": {1: profile_html},
-            "manga/one": {1: f'<ul class="cardDeck cardGrid">{_ap_card(1, "First")}</ul>'},
-            "manga/two": {1: f'<ul class="cardDeck cardGrid">{_ap_card(2, "Second")}</ul>'},
-        }
-        client = _ApFakeClient(spec)
-
-        exports = mu._ap_export_all_lists(_as_ap_client(client), "u")
-
-        self.assertEqual(len(exports), 2, f"a duplicate label silently overwrote a list: {exports.keys()}")
-        all_ids = {sid for items in exports.values() for sid in mu.get_series_ids(items)}
-        self.assertEqual(all_ids, {1, 2})
-
-    def test_ap_list_types_has_no_duplicate_labels(self):
-        """If this ever fails, a new collision has crept into the label map --
-        the exact failure mode manga/stalled vs anime/stalled hit before they
-        were named apart. New entries should get their own distinct label
-        rather than relying on the dedup guard to paper over it."""
-        labels = list(mu.AP_LIST_TYPES.values())
-        self.assertEqual(len(labels), len(set(labels)), f"duplicate labels in AP_LIST_TYPES: {labels}")
-
-
-# Option 4 is handed the MangaUpdates client like every option, and never
-# touches it.
+# ==================== Anime-Planet export files ====================
+# Every option is handed the MangaUpdates client; option 4 never touches it.
 _NO_MU_CLIENT = cast(mu._ClientLike, None)
 
 
-def _ap_profile(**counts: int) -> str:
-    """A profile statList with one entry per list type, e.g. manga_reading=2."""
-    items = "".join(
-        f'<li class="status"><a href="/users/u/{key.replace("_", "/", 1)}">'
-        f'<span class="slCount">{count}</span><span class="slLabel">x</span></a></li>'
-        for key, count in counts.items()
-    )
-    return f'<ul class="statList">{items}</ul>'
+def _ap_entry(name: str, status: str) -> dict:
+    """One title as the site exports it (read off a real file, 2026-12-19)."""
+    progress = {"eps": 0} if "watch" in status else {"ch": 0, "vol": 0}
+    return {"name": name, "status": status, "started": None, "completed": None, "rating": 0, **progress}
 
 
-class TestAnimePlanetScan(TempExportsCase):
-    """Option 4 end to end, against a scripted Anime-Planet and a temp tree."""
+def _ap_file(kind: str, *entries: dict, user: str = "u") -> str:
+    export = {"type": kind, "date": "2026-12-19 18:21+0000", "version": "0.1a"}
+    return json.dumps({"user": {"name": user}, "export": export, "entries": list(entries)})
+
+
+class TestAnimePlanetExport(TempExportsCase):
+    """Option 4 end to end, against a temp Downloads folder and a browser that never opens."""
 
     def setUp(self) -> None:
         super().setUp()
         self.ap_dir = os.path.join(self.dir.name, "anime-planet")
-        for name, value in (("AP_EXPORTS_DIR", self.ap_dir), ("AP_USERNAME", "u")):
-            patcher = patch.object(mu, name, value)
+        self.downloads = os.path.join(self.dir.name, "Down [1] loads")
+        os.makedirs(self.downloads)
+        self.opened: list[str] = []
+        self.browser_opens = True
+        for target, name, value in (
+            (mu, "AP_EXPORTS_DIR", self.ap_dir),
+            (mu, "DOWNLOADS_DIR", self.downloads),
+            (mu.webbrowser, "open", self._open),
+        ):
+            patcher = patch.object(target, name, value)
             patcher.start()
             self.addCleanup(patcher.stop)
 
-    def _scan(self, spec):
-        with patch.object(mu, "_AnimePlanetClient", lambda: _ApFakeClient(spec)), _LogCapture() as cap:
-            mu.run_anime_planet_scan(_NO_MU_CLIENT)
+    def _open(self, url):
+        self.opened.append(url)
+        return self.browser_opens
+
+    def _download(self, kind, *entries, text=None, copy="", age=0.0):
+        """Save an export file as a browser would, `age` seconds ago."""
+        path = os.path.join(self.downloads, f"export-{kind}-u{copy}.json")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(_ap_file(kind, *entries) if text is None else text)
+        saved = time.time() - age
+        os.utime(path, (saved, saved))
+
+    def _run(self, answers=(), while_waiting=()):
+        """Run option 4. Each second it waits runs the next step of while_waiting."""
+        steps = iter(while_waiting)
+
+        def sleep(_seconds):
+            step = next(steps, None)
+            self.assertIsNotNone(step, "still waiting after every file was downloaded")
+            step()
+
+        with (
+            patch("builtins.input", side_effect=list(answers)) as asked,
+            patch.object(mu.time, "sleep", sleep),
+            _LogCapture() as cap,
+        ):
+            mu.run_anime_planet_export(_NO_MU_CLIENT)
+        self.assertEqual(asked.call_count, len(answers), "an expected question was not asked")
         return mu._strip_ansi(cap.text)
 
     def _folders(self):
-        return sorted(d for d in os.listdir(self.ap_dir) if mu._is_export_folder(d))
-
-    def test_a_short_list_stops_the_run_and_keeps_the_previous_export(self):
-        """Reproduced before this fix: the profile said 3, the list page held
-        1, and the run saved it with a warning -- then reported "Removed: B"
-        and "Removed: C" for titles still on the account."""
-        self._scan({"": {1: _ap_profile(manga_reading=3)}, "manga/reading": {1: _ap_page(*_ap_cards(1, 3))}})
-        before = self._folders()
-        with open(os.path.join(self.ap_dir, before[0], "Reading.json"), encoding="utf-8") as f:
-            saved = f.read()
-
-        with self.assertRaises(ValueError) as caught:
-            self._scan({"": {1: _ap_profile(manga_reading=3)}, "manga/reading": {1: _ap_page(*_ap_cards(1, 1))}})
-
-        self.assertIn("1 of 3", str(caught.exception))
-        self.assertEqual(self._folders(), before, "a short export was saved")
-        with open(os.path.join(self.ap_dir, before[0], "Reading.json"), encoding="utf-8") as f:
-            self.assertEqual(f.read(), saved, "the previous export was touched")
-
-    def test_a_list_emptied_since_the_last_run_reads_as_a_move(self):
-        """Reproduced before this fix: Alpha finished, Reading went to 0, and
-        the diff said "[Read] + Added: Alpha" and "[Reading] LIST REMOVED (no
-        longer exists)" -- the list exists, and nothing was added."""
-        self._scan(
-            {
-                "": {1: _ap_profile(manga_reading=1, manga_read=1)},
-                "manga/reading": {1: _ap_page(_ap_card(1, "Alpha"))},
-                "manga/read": {1: _ap_page(_ap_card(2, "Beta"))},
-            }
-        )
-        text = self._scan(
-            {
-                "": {1: _ap_profile(manga_reading=0, manga_read=2)},
-                "manga/read": {1: _ap_page(_ap_card(1, "Alpha"), _ap_card(2, "Beta"))},
-            }
-        )
-
-        self.assertIn("Moved series", text)
-        self.assertRegex(text, r"Alpha\s+Reading → Read")
-        self.assertNotIn("Added:", text)
-        self.assertNotIn("LIST REMOVED", text)
-
-    def test_a_profile_with_every_list_at_zero_saves_nothing(self):
-        """All zeros is far likelier a page that did not show the counts than
-        an account emptied overnight; saving it would report every title as
-        removed."""
-        text = self._scan({"": {1: _ap_profile(manga_reading=0, manga_read=0)}})
-        self.assertIn("No non-empty Anime-Planet lists", text)
-        self.assertFalse(os.path.isdir(self.ap_dir) and self._folders())
-
-    def test_an_unknown_user_is_named_not_reported_as_unreachable(self):
-        with self.assertRaises(ValueError) as caught:
-            self._scan({})  # the profile answers 404
-        self.assertIn("AP_USERNAME", str(caught.exception))
-
-    def test_a_refused_request_is_not_called_unreachable(self):
-        class Forbidden(_ApFakeClient):
-            def get(self, path, params=None):  # noqa: ARG002
-                return _FakeApApiResponse(403, "")
-
-        with patch.object(mu, "_AnimePlanetClient", lambda: Forbidden({})), _LogCapture() as cap:
-            mu.run_anime_planet_scan(_NO_MU_CLIENT)
-        self.assertIn("answered HTTP 403", cap.text)
-        self.assertNotIn("Could not reach", cap.text)
-
-
-class TestAnimePlanetClientRetries(unittest.TestCase):
-    """Anime-Planet requests went out bare: one 429, or one dropped
-    connection among up to LIST_PAGE_WORKERS pages in flight, ended option 4."""
-
-    def _client(self, handler) -> mu._AnimePlanetClient:
-        ap = mu._AnimePlanetClient()
-        ap.client.close()
-        ap.client = httpx.Client(transport=httpx.MockTransport(handler), follow_redirects=True)
-        self.addCleanup(ap.close)
-        return ap
-
-    def test_a_rate_limited_page_is_retried(self):
-        answers = [httpx.Response(429, headers={"Retry-After": "0"}), httpx.Response(200, text="ok")]
-        sent = []
-
-        def handler(request):
-            sent.append(request.url.path)
-            return answers.pop(0)
-
-        with patch.object(mu, "time"):
-            resp = self._client(handler).get("/users/u/manga/read")
-
-        self.assertEqual(resp.status_code, 200)
-        self.assertEqual(sent, ["/users/u/manga/read", "/users/u/manga/read"])
-
-    def test_a_dropped_connection_is_retried(self):
-        calls = []
-
-        def handler(request):
-            calls.append(request)
-            if len(calls) == 1:
-                raise httpx.RemoteProtocolError("Server disconnected without sending a response.")
-            return httpx.Response(200, text="ok")
-
-        with patch.object(mu, "time"):
-            self.assertEqual(self._client(handler).get("/users/u").status_code, 200)
-        self.assertEqual(len(calls), 2)
-
-
-class TestAnimePlanetPagesNeeded(unittest.TestCase):
-    def test_counts_at_or_below_one_page_need_one_page(self):
-        self.assertEqual(mu._ap_pages_needed(0, 560), 0)
-        self.assertEqual(mu._ap_pages_needed(1, 560), 1)
-        self.assertEqual(mu._ap_pages_needed(560, 560), 1)
-
-    def test_one_item_over_a_page_boundary_adds_exactly_one_page(self):
-        self.assertEqual(mu._ap_pages_needed(561, 560), 2)
-
-    def test_a_non_positive_count_needs_no_pages(self):
-        self.assertEqual(mu._ap_pages_needed(-1, 560), 0)
-
-
-# ==================== Anime-Planet bot check ====================
-_BOT_CHECK_PAGE = "<html><head><title>Just a moment...</title></head><body>Checking</body></html>"
-
-
-class TestBotCheckDetection(unittest.TestCase):
-    def test_cloudflares_header_marks_a_bot_check(self):
-        resp = httpx.Response(403, headers={"cf-mitigated": "challenge"}, text="")
-        self.assertTrue(mu._is_bot_check(resp))
-
-    def test_a_bot_check_title_marks_one_in_any_letter_case(self):
-        for title in ("Just a moment...", "ATTENTION REQUIRED! | Cloudflare", "checking your browser"):
-            with self.subTest(title):
-                self.assertTrue(mu._is_bot_check(httpx.Response(200, text=f"<title>{title}</title>")))
-
-    def test_a_plain_refusal_or_a_real_page_is_not_a_bot_check(self):
-        self.assertFalse(mu._is_bot_check(httpx.Response(403, text="Forbidden")))
-        self.assertFalse(mu._is_bot_check(httpx.Response(200, text=AP_PROFILE_HTML)))
-
-    def test_a_bot_check_answered_with_200_still_raises(self):
-        """A check page sent with 200 would parse as a profile without lists
-        or a list without titles: "nothing to export", when it was blocked."""
-        resp = httpx.Response(200, text=_BOT_CHECK_PAGE, request=httpx.Request("GET", "https://x/"))
-        with self.assertRaises(httpx.HTTPStatusError) as caught:
-            mu._ap_raise_for_status(resp)
-        self.assertIn("bot check", str(caught.exception))
-
-
-class TestAnimePlanetScanBotCheck(TempExportsCase):
-    """Since 2026-12-01 option 4 only said "Anime-Planet answered HTTP 403"."""
-
-    def setUp(self) -> None:
-        super().setUp()
-        self.ap_dir = os.path.join(self.dir.name, "anime-planet")
-        for name, value in (("AP_EXPORTS_DIR", self.ap_dir), ("AP_USERNAME", "u")):
-            patcher = patch.object(mu, name, value)
-            patcher.start()
-            self.addCleanup(patcher.stop)
-
-    def _scan(self, answer):
-        """Run option 4 against a site that answers each request with answer(path)."""
-
-        class Site(_ApFakeClient):
-            def get(self, path, params=None):  # noqa: ARG002
-                return answer(path)
-
-        with patch.object(mu, "_AnimePlanetClient", lambda: Site({})), _LogCapture() as cap:
-            mu.run_anime_planet_scan(_NO_MU_CLIENT)
-        return cap.text
-
-    def _assert_bot_check_said(self, text):
-        self.assertIn("bot check", text)
-        self.assertIn("option 5", text)
-        self.assertNotIn("answered HTTP", text)
-        self.assertFalse(os.path.isdir(self.ap_dir), "something was saved")
-
-    def test_a_403_bot_check_on_the_profile_points_to_option_5(self):
-        text = self._scan(lambda _path: _FakeApApiResponse(403, "", {"cf-mitigated": "challenge"}))
-        self._assert_bot_check_said(text)
-        self.assertIn("HTTP 403", text)
-
-    def test_a_bot_check_answered_with_200_is_not_called_an_empty_profile(self):
-        text = self._scan(lambda _path: _FakeApApiResponse(200, _BOT_CHECK_PAGE))
-        self._assert_bot_check_said(text)
-        self.assertNotIn("No non-empty", text)
-
-    def test_a_bot_check_on_a_list_page_is_named_too(self):
-        def site(path):
-            if path == "/users/u":
-                return _FakeApApiResponse(200, _ap_profile(manga_reading=1))
-            return _FakeApApiResponse(403, _BOT_CHECK_PAGE)
-
-        self._assert_bot_check_said(self._scan(site))
-
-
-# ==================== Anime-Planet helpers shared by options 4 and 5 ====================
-class TestAnimePlanetAddresses(unittest.TestCase):
-    def test_list_urls_carry_the_same_query_option_4_sends(self):
-        self.assertEqual(
-            mu._ap_list_url("u", "manga/read"), "https://www.anime-planet.com/users/u/manga/read?per_page=560"
-        )
-        self.assertEqual(
-            mu._ap_list_url("u", "manga/read", 3),
-            "https://www.anime-planet.com/users/u/manga/read?page=3&per_page=560",
-        )
-        self.assertEqual(mu._ap_list_params(3, mu._AP_PER_PAGE), {"page": 3, "per_page": 560})
-
-    def test_absolute_profile_links_map_to_the_same_list(self):
-        """A browser may save the profile with absolute links; they used to
-        come out as an unknown list named after the whole address."""
-        html = (
-            '<ul class="statList"><li class="status1">'
-            '<a href="https://www.anime-planet.com/users/u/manga/read?sort=title">'
-            '<span class="slCount">4</span></a></li></ul>'
-        )
-        [(key, _href, label, count)] = mu._ap_parse_profile_list_counts(html)
-        self.assertEqual((key, label, count), ("manga/read", "Read", 4))
-
-    def test_class_names_are_matched_as_words_not_whole_attributes(self):
-        """A page saved after the site's scripts ran can carry extra classes;
-        @class='cardName' missed the title and @class="slCount" the count."""
-        profile = (
-            '<ul class="statList"><li class="status1"><a href="/users/u/manga/read">'
-            '<span class="slCount big">3</span></a></li></ul>'
-        )
-        self.assertEqual(mu._ap_parse_profile_list_counts(profile)[0][3], 3)
-        card = (
-            '<ul class="cardDeck cardGrid"><li data-type="manga" data-id="5">'
-            '<a class="tooltip manga5" href="/manga/x"><h3 class="cardName is-loaded">Five</h3></a></li></ul>'
-        )
-        self.assertEqual(mu.get_series_ids(mu._ap_parse_list_entries(card)), {5: "Five"})
-        not_a_title = card.replace('class="cardName is-loaded"', 'class="cardNameplate"')
-        self.assertEqual(mu._ap_parse_list_entries(not_a_title), [])
-
-    def test_card_links_resolve_against_the_site(self):
-        for href, url in (
-            ("/manga/x", "https://www.anime-planet.com/manga/x"),
-            ("https://www.anime-planet.com/manga/x", "https://www.anime-planet.com/manga/x"),
-            ("//www.anime-planet.com/manga/x", "https://www.anime-planet.com/manga/x"),
-            ("manga/x", "https://www.anime-planet.com/manga/x"),
-            ("", ""),
-            ("http://[x", "http://[x"),  # urllib cannot parse it: kept as it came, not raised
-        ):
-            with self.subTest(href):
-                [entry] = mu._ap_parse_list_entries(f'<ul class="cardDeck cardGrid">{_ap_card(1, "T", href)}</ul>')
-                self.assertEqual(entry["record"]["series"]["url"], url)
-
-    def test_saved_names_are_plain_and_stay_inside_the_folder(self):
-        self.assertEqual(mu._ap_saved_name("manga/read"), "manga-read")
-        self.assertEqual(mu._ap_saved_name("anime/wanttowatch", 2), "anime-wanttowatch-page2")
-        self.assertEqual(mu._ap_saved_name("../../Windows/System32"), "windows-system32")
-        self.assertEqual(mu._ap_saved_name("///"), "list")
-
-    def test_a_profile_link_urllib_cannot_parse_stops_like_any_unreadable_entry(self):
-        html = (
-            '<ul class="statList"><li class="status1"><a href="http://[x"><span class="slCount">1</span></a></li></ul>'
-        )
-        with self.assertRaises(ValueError) as caught:
-            mu._ap_parse_profile_list_counts(html)
-        self.assertIn("Nothing was saved", str(caught.exception))
-
-    def test_a_saved_from_note_urllib_cannot_parse_is_no_note(self):
-        self.assertIsNone(mu._ap_saved_from("<!-- saved from url=(0009)http://[x -->"))
-
-    def test_the_profile_owner_is_read_from_its_links(self):
-        self.assertEqual(mu._ap_profile_owner("/users/Someone/manga/read"), "Someone")
-        self.assertEqual(mu._ap_profile_owner("https://www.anime-planet.com/users/x/anime/watched"), "x")
-        self.assertIsNone(mu._ap_profile_owner("/manga/read"))
-
-
-# ==================== option 5: Anime-Planet pages saved in a browser ====================
-def _saved_from(url: str) -> str:
-    """The note Chrome and Edge put at the top of a "Webpage, Complete" save."""
-    return f"<!-- saved from url=({len(url):04d}){url} -->\n"
-
-
-class TestAnimePlanetImport(TempExportsCase):
-    """Option 5 end to end, against pages in a temp import folder."""
-
-    def setUp(self) -> None:
-        super().setUp()
-        self.ap_dir = os.path.join(self.dir.name, "anime-planet")
-        self.import_dir = os.path.join(self.dir.name, "imports")
-        for name, value in (
-            ("AP_EXPORTS_DIR", self.ap_dir),
-            ("AP_IMPORT_DIR", self.import_dir),
-            ("AP_USERNAME", "u"),
-        ):
-            patcher = patch.object(mu, name, value)
-            patcher.start()
-            self.addCleanup(patcher.stop)
-
-    def _save(self, name, html, encoding="utf-8"):
-        os.makedirs(self.import_dir, exist_ok=True)
-        with open(os.path.join(self.import_dir, name), "w", encoding=encoding) as f:
-            f.write(html)
-
-    def _import(self, answers=("n",), level=logging.DEBUG):
-        with patch("builtins.input", side_effect=list(answers)), _LogCapture(level) as cap:
-            mu.run_anime_planet_import(_NO_MU_CLIENT)
-        return mu._strip_ansi(cap.text)
-
-    def _refused(self):
-        """Run option 5 where it must refuse: one message on screen, nothing saved.
-
-        Through the menu's handler a refusal came with a traceback on screen;
-        it now goes to the log file only.
-        """
-        on_screen = self._import(level=logging.INFO)
-        self.assertIn("Nothing was saved", on_screen)
-        self.assertNotIn("Traceback", on_screen)
-        self.assertEqual(self._folders(), [])
-        return on_screen
-
-    def _folders(self):
-        if not os.path.isdir(self.ap_dir):
-            return []
-        return sorted(d for d in os.listdir(self.ap_dir) if mu._is_export_folder(d))
+        return mu._export_folders(self.ap_dir)
 
     def _exported(self, label):
         with open(os.path.join(self.ap_dir, self._folders()[-1], f"{label}.json"), encoding="utf-8") as f:
-            return mu.get_series_ids(json.load(f))
+            return json.load(f)
 
-    def test_an_empty_folder_says_where_to_save_the_profile(self):
-        text = self._import()
+    def _titles(self, label):
+        return list(mu.get_series_ids(self._exported(label)).values())
 
-        self.assertTrue(os.path.isdir(self.import_dir), "the folder to save into was not created")
-        self.assertIn(self.import_dir, text)
-        self.assertIn("profile.html", text)
-        self.assertIn("https://www.anime-planet.com/users/u", text)
-        self.assertEqual(self._folders(), [])
+    def test_it_opens_the_page_waits_for_both_files_and_leaves_nothing_behind(self):
+        text = self._run(
+            while_waiting=[
+                lambda: None,
+                lambda: self._download("manga", _ap_entry("Alpha", "reading"), age=-1),
+                lambda: self._download("anime", _ap_entry("Beta", "watched"), age=-1),
+            ]
+        )
 
-    def test_every_missing_list_page_is_named_at_once_with_its_address(self):
-        self._save("profile.html", _ap_profile(manga_reading=2, manga_read=0, anime_watched=1))
+        self.assertEqual(self.opened, [mu.AP_EXPORT_PAGE])
+        self.assertIn(self.downloads, text)
+        self.assertEqual(self._titles("Reading"), ["Alpha"])
+        self.assertEqual(self._titles("Watched"), ["Beta"])
+        self.assertEqual(self._exported("Want to Read"), [], "an empty list is still exported")
+        self.assertEqual(os.listdir(self.downloads), [])
 
-        text = self._import()
+    def test_everything_the_site_exported_for_a_title_is_kept(self):
+        entry = {**_ap_entry("Alpha", "reading"), "rating": 4.5, "ch": 12, "started": "2026-01-02"}
+        self._download("manga", entry)
+        self._download("anime")
 
-        self.assertIn("manga-reading.html", text)
-        self.assertIn("https://www.anime-planet.com/users/u/manga/reading?per_page=560", text)
-        self.assertIn("anime-watched.html", text)
-        self.assertNotIn("manga-read.html", text, "an empty list has no page to save")
-        self.assertEqual(self._folders(), [])
+        self._run(answers=["y"])
 
-    def test_saved_pages_are_exported_like_option_4_and_kept_on_no(self):
-        self._save("profile.html", _ap_profile(manga_reading=2, manga_read=0, anime_watched=1))
-        self._save("manga-reading.html", _ap_page(_ap_card(1, "Alpha"), _ap_card(2, "Beta")))
-        self._save("Anime-Watched.HTM", _ap_page(_ap_card(7, "Gamma", "/anime/g", data_type="anime")))
+        self.assertEqual(self._exported("Reading")[0]["entry"], entry)
 
-        text = self._import(answers=["n"])
+    def test_files_already_there_are_used_only_after_a_yes(self):
+        self._download("manga", _ap_entry("Old", "read"), age=3600)
+        self._download("anime", age=3600)
 
-        self.assertEqual(self._exported("Reading"), {1: "Alpha", 2: "Beta"})
-        self.assertEqual(self._exported("Read"), {})
-        self.assertEqual(self._exported("Watched"), {7 + mu._AP_ANIME_ID_OFFSET: "Gamma"})
-        self.assertIn("Kept the saved pages", text)
-        self.assertEqual(len(os.listdir(self.import_dir)), 3)
+        def download_again():
+            self._download("manga", _ap_entry("New", "read"), copy=" (1)", age=-1)
+            self._download("anime", copy=" (1)", age=-1)
 
-    def test_yes_deletes_the_pages_read_and_nothing_else(self):
-        """A "Webpage, Complete" folder next to a page may be from another
-        save, and the question was about pages: it is named, not deleted."""
-        self._save("profile.html", _ap_profile(manga_reading=1))
-        self._save("manga-reading.html", _ap_page(_ap_card(1, "Alpha")))
-        self._save("notes.html", "<p>mine</p>")
-        os.makedirs(os.path.join(self.import_dir, "manga-reading_files"))
+        self._run(answers=["n"], while_waiting=[download_again])
 
-        text = self._import(answers=["y"])
+        self.assertEqual(self._titles("Read"), ["New"])
+        self.assertEqual(sorted(os.listdir(self.downloads)), ["export-anime-u.json", "export-manga-u.json"])
 
-        self.assertIn("notes.html", text, "a page that was not read is not named")
-        self.assertIn("Deleted the 2 saved page(s)", text)
-        self.assertIn("Left alone: manga-reading_files", text)
-        self.assertEqual(sorted(os.listdir(self.import_dir)), ["manga-reading_files", "notes.html"])
+        self._run(answers=["y"])
 
-    def test_a_page_saved_again_while_the_question_was_open_is_kept(self):
-        self._save("profile.html", _ap_profile(manga_reading=1))
-        self._save("manga-reading.html", _ap_page(_ap_card(1, "Alpha")))
+        self.assertEqual(self._titles("Read"), ["Old"])
+        self.assertEqual(os.listdir(self.downloads), [])
+        self.assertEqual(len(self.opened), 1, "the browser was opened although the files were accepted")
 
-        def answer(_prompt):
-            self._save("manga-reading.html", _ap_page(_ap_card(1, "Alpha"), _ap_card(2, "Beta")))
-            return "y"
+    def test_one_old_file_is_never_paired_with_a_new_one(self):
+        self._download("anime", _ap_entry("Stale", "watched"), age=3600)
 
-        with patch("builtins.input", answer), _LogCapture() as cap:
-            mu.run_anime_planet_import(_NO_MU_CLIENT)
+        self._run(
+            while_waiting=[
+                lambda: self._download("manga", age=-1),
+                lambda: self._download("anime", _ap_entry("Fresh", "watched"), copy=" (1)", age=-1),
+            ]
+        )
 
-        self.assertIn("Kept manga-reading.html: it changed after it was read", cap.text)
-        self.assertIn("Deleted 1 of the 2 saved page(s)", cap.text)
-        self.assertEqual(os.listdir(self.import_dir), ["manga-reading.html"])
+        self.assertEqual(self._titles("Watched"), ["Fresh"])
 
-    def test_an_import_is_compared_with_the_last_export_from_the_site(self):
-        spec = {
-            "": {1: _ap_profile(manga_reading=1, manga_read=1)},
-            "manga/reading": {1: _ap_page(_ap_card(1, "Alpha"))},
-            "manga/read": {1: _ap_page(_ap_card(2, "Beta"))},
-        }
-        with patch.object(mu, "_AnimePlanetClient", lambda: _ApFakeClient(spec)), _LogCapture():
-            mu.run_anime_planet_scan(_NO_MU_CLIENT)
-        self._save("profile.html", _ap_profile(manga_reading=0, manga_read=2))
-        self._save("manga-read.html", _ap_page(_ap_card(1, "Alpha"), _ap_card(2, "Beta")))
+    def test_the_newest_of_several_copies_is_used(self):
+        self._download("manga", _ap_entry("Old", "read"), age=60)
+        self._download("manga", _ap_entry("New", "read"), copy=" (1)", age=5)
+        self._download("anime")
 
-        text = self._import()
+        self._run(answers=["y"])
+
+        self.assertEqual(self._titles("Read"), ["New"])
+
+    def test_a_download_still_under_way_is_waited_for(self):
+        self._run(
+            while_waiting=[
+                lambda: (self._download("anime", age=-1), self._download("manga", text="", age=-1)),
+                lambda: self._download("manga", _ap_entry("Alpha", "read"), age=-1),
+            ]
+        )
+
+        self.assertEqual(self._titles("Read"), ["Alpha"])
+
+    def test_a_file_the_browser_replaces_at_that_moment_is_waited_for(self):
+        real_stat = os.stat
+        gone = []
+
+        def stat(path, *args, **kwargs):
+            if "export-manga" in str(path) and not gone:
+                gone.append(path)
+                raise FileNotFoundError(path)
+            return real_stat(path, *args, **kwargs)
+
+        def download():
+            self._download("manga", _ap_entry("Alpha", "read"), age=-1)
+            self._download("anime", age=-1)
+
+        with patch.object(mu.os, "stat", stat):
+            self._run(while_waiting=[download, lambda: None])
+
+        self.assertEqual(len(gone), 1)
+        self.assertEqual(self._titles("Read"), ["Alpha"])
+
+    def test_a_finished_title_reads_as_a_move_like_option_1(self):
+        self._download("manga", _ap_entry("Alpha", "reading"), _ap_entry("Beta", "read"))
+        self._download("anime")
+        self._run(answers=["y"])
+        self._download("manga", _ap_entry("Alpha", "read"), _ap_entry("Beta", "read"), _ap_entry("Gamma", "read"))
+        self._download("anime")
+
+        text = self._run(answers=["y"])
 
         self.assertRegex(text, r"Alpha\s+Reading → Read")
+        self.assertRegex(text, r"Added:\s+Gamma")
         self.assertNotIn("LIST REMOVED", text)
         self.assertEqual(len(self._folders()), 2)
 
-    def test_a_list_longer_than_a_page_asks_for_its_other_pages(self):
-        cards = _ap_cards(1, 80)
-        self._save("profile.html", _ap_profile(manga_reading=80))
-        self._save("manga-reading.html", _ap_page(*cards[:35]))
+    def test_a_manga_and_an_anime_of_the_same_name_stay_apart(self):
+        self._download("manga", _ap_entry("Berserk", "stalled"))
+        self._download("anime", _ap_entry("Berserk", "stalled"))
 
-        text = self._import()
+        self._run(answers=["y"])
 
-        self.assertIn("manga-reading-page2.html", text)
-        self.assertIn("manga/reading?page=3&per_page=560", text)
-        self.assertEqual(self._folders(), [])
+        [manga], [anime] = self._exported("Manga Stalled"), self._exported("Anime Stalled")
+        self.assertNotEqual(manga["record"]["series"]["id"], anime["record"]["series"]["id"])
 
-        self._save("manga-reading-page2.html", _ap_page(*cards[35:70]))
-        self._save("manga-reading-page3.html", _ap_page(*cards[70:]))
-        self._import()
+    def test_no_two_lists_share_a_name(self):
+        labels = [label for lists in mu.AP_LISTS.values() for label in lists.values()]
+        self.assertEqual(len(labels), len(set(labels)))
 
-        self.assertEqual(len(self._exported("Reading")), 80)
+    def test_a_status_not_known_yet_gets_its_own_list(self):
+        self._download("manga", _ap_entry("Alpha", "rereading"))
+        self._download("anime")
 
-    def test_a_huge_count_asks_for_no_more_pages_than_option_4_would_read(self):
-        self._save("profile.html", _ap_profile(manga_reading=10_000_000))
+        self._run(answers=["y"])
 
-        with patch.object(mu, "MAX_LIST_PAGES", 3):
-            text = self._import()
+        self.assertEqual(self._titles("Manga rereading"), ["Alpha"])
 
-        self.assertIn("manga-reading-page3.html", text)
-        self.assertNotIn("page4", text)
-
-    def test_a_refusal_keeps_its_traceback_for_the_log_file(self):
-        self._save("profile.html", "<p>hello</p>")
-
-        self.assertIn("Traceback", self._import(level=logging.DEBUG))
-
-    def test_a_short_list_stops_the_import_and_saves_nothing(self):
-        self._save("profile.html", _ap_profile(manga_reading=3))
-        self._save("manga-reading.html", _ap_page(_ap_card(1, "Alpha")))
-
-        text = self._refused()
-
-        self.assertIn("1 of the 3", text)
-        self.assertEqual(self._folders(), [])
-
-    def test_more_titles_than_the_profile_counts_stops_the_import(self):
-        """A list saved at another time than the profile: titles that left the
-        list since would be exported as still on it."""
-        self._save("profile.html", _ap_profile(manga_reading=1))
-        self._save("manga-reading.html", _ap_page(_ap_card(1, "Alpha"), _ap_card(2, "Beta")))
-
-        text = self._refused()
-
-        self.assertIn("more than the 1", text)
-        self.assertEqual(self._folders(), [])
-
-    def test_pages_that_are_not_what_their_name_says_are_refused(self):
-        anime_page = _ap_page(_ap_card(7, "Gamma", "/anime/g", data_type="anime"))
-        stranger = _ap_profile(manga_reading=1).replace("/users/u/", "/users/someone/")
+    def test_a_file_that_cannot_be_trusted_saves_nothing_and_is_kept(self):
+        """Skipping what cannot be read would report those titles as removed."""
         cases = {
-            "the bot check saved as the profile": ({"profile.html": _BOT_CHECK_PAGE}, "bot check"),
-            "a page without list counts": ({"profile.html": "<p>hello</p>"}, "no list counts"),
-            "another user's profile": ({"profile.html": stranger}, "someone"),
-            "anime saved as a manga list": (
-                {"profile.html": _ap_profile(manga_reading=1), "manga-reading.html": anime_page},
-                "wrong name",
-            ),
-            "the bot check saved as a list": (
-                {"profile.html": _ap_profile(manga_reading=1), "manga-reading.html": _BOT_CHECK_PAGE},
-                "bot check",
-            ),
+            "not JSON": "<html>Just a moment...</html>",
+            "not an object": "[]",
+            "the other kind": _ap_file("anime"),
+            "no account name": '{"export": {"type": "manga"}, "entries": []}',
+            "no entries": '{"user": {"name": "u"}, "export": {"type": "manga"}}',
+            "entries of another type": '{"user": {"name": "u"}, "export": {"type": "manga"}, "entries": {}}',
+            "an entry that is no object": _ap_file("manga", cast(dict, None)),
+            "an entry without a status": _ap_file("manga", {"name": "Alpha"}),
+            "an entry with an empty name": _ap_file("manga", _ap_entry("", "read")),
         }
-        for case, (files, message) in cases.items():
+        self._download("anime")
+        for case, text in cases.items():
             with self.subTest(case):
-                for name in os.listdir(self.import_dir) if os.path.isdir(self.import_dir) else []:
-                    os.remove(os.path.join(self.import_dir, name))
-                for name, html in files.items():
-                    self._save(name, html)
-                text = self._refused()
-                self.assertIn(message, text)
+                self._download("manga", text=text)
+                with self.assertRaisesRegex(ValueError, "export-manga-u.json is not an Anime-Planet manga export"):
+                    self._run(answers=["y"])
                 self.assertEqual(self._folders(), [])
+                self.assertEqual(len(os.listdir(self.downloads)), 2)
 
-    def test_a_page_that_cannot_be_deleted_is_named_and_the_rest_still_go(self):
-        self._save("profile.html", _ap_profile(manga_reading=1))
-        self._save("manga-reading.html", _ap_page(_ap_card(1, "Alpha")))
-        real_remove = os.remove
+    def test_files_of_two_accounts_are_not_saved_as_one_export(self):
+        self._download("manga", text=_ap_file("manga", _ap_entry("Alpha", "read"), user="alice"))
+        self._download("anime", text=_ap_file("anime", user="bob"))
 
-        def remove(path):
-            if path.endswith("manga-reading.html"):
-                raise PermissionError("in use")
-            real_remove(path)
+        with self.assertRaisesRegex(ValueError, "manga from alice, anime from bob"):
+            self._run(answers=["y"])
 
-        with patch.object(mu.os, "remove", remove):
-            text = self._import(answers=["y"])
+        self.assertEqual(self._folders(), [])
+        self.assertEqual(len(os.listdir(self.downloads)), 2)
+
+    def test_the_last_title_leaving_every_list_is_reported(self):
+        self._download("manga", _ap_entry("Alpha", "read"))
+        self._download("anime")
+        self._run(answers=["y"])
+        self._download("manga")
+        self._download("anime")
+
+        self.assertRegex(self._run(answers=["y"]), r"Removed:\s+Alpha")
+        self.assertEqual(self._exported("Read"), [])
+
+    def test_a_browser_that_does_not_open_is_said_and_the_wait_goes_on(self):
+        self.browser_opens = False
+
+        text = self._run(while_waiting=[lambda: (self._download("manga", age=-1), self._download("anime", age=-1))])
+
+        self.assertIn("Open the address above yourself", text)
+        self.assertEqual(len(self._folders()), 1)
+
+    def test_a_file_that_cannot_be_deleted_is_named_after_the_export(self):
+        self._download("manga", _ap_entry("Alpha", "read"))
+        self._download("anime")
+
+        with patch.object(mu.os, "remove", side_effect=PermissionError("in use")):
+            text = self._run(answers=["y"])
 
         self.assertIn("Could not delete", text)
-        self.assertIn("in use", text)
-        self.assertIn("Deleted 1 of the 2 saved page(s)", text)
-        self.assertNotIn("Deleted the", text)
-        self.assertEqual(os.listdir(self.import_dir), ["manga-reading.html"])
+        self.assertEqual(self._titles("Read"), ["Alpha"])
 
-    def test_a_short_last_page_is_refused_when_the_limit_cut_nothing_off(self):
-        """Reaching MAX_LIST_PAGES only excuses a shortfall when pages past it
-        were left out; here the list fits in exactly that many."""
-        self._save("profile.html", _ap_profile(manga_reading=4))
-        self._save("manga-reading.html", _ap_page(_ap_card(1, "A"), _ap_card(2, "B")))
-        self._save("manga-reading-page2.html", _ap_page(_ap_card(3, "C")))
-
-        with _small_ap_pages(), patch.object(mu, "MAX_LIST_PAGES", 2):
-            text = self._refused()
-
-        self.assertIn("3 of the 4", text)
-
-    def test_a_list_past_the_page_limit_is_kept_with_a_warning_as_in_option_4(self):
-        self._save("profile.html", _ap_profile(manga_reading=5))
-        self._save("manga-reading.html", _ap_page(_ap_card(1, "A")))
-        self._save("manga-reading-page2.html", _ap_page(_ap_card(2, "B")))
-
-        with _small_ap_pages(), patch.object(mu, "MAX_LIST_PAGES", 2):
-            text = self._import()
-
-        self.assertIn("hit page limit", text)
-        self.assertEqual(self._exported("Reading"), {1: "A", 2: "B"})
-
-    def test_a_page_whose_noted_address_is_another_list_is_refused(self):
-        """Chrome notes the address in a "Webpage, Complete" save. A list saved
-        under another list's name, holding as many titles, used to pass."""
-        self._save("profile.html", _ap_profile(manga_reading=1))
-        for url, why in (
-            ("https://www.anime-planet.com/users/u/manga/read?per_page=560", "another list"),
-            ("https://www.anime-planet.com/users/u/manga/reading?page=2&per_page=560", "another page"),
-            ("https://www.anime-planet.com/users/someone/manga/reading", "another user"),
-        ):
-            with self.subTest(why):
-                self._save("manga-reading.html", _saved_from(url) + _ap_page(_ap_card(1, "Alpha")))
-                text = self._refused()
-                self.assertIn(f"manga-reading.html was saved from {url}", text)
-                self.assertIn("https://www.anime-planet.com/users/u/manga/reading?per_page=560", text)
-
-    def test_a_page_whose_noted_address_matches_is_read(self):
-        self._save("profile.html", _saved_from("https://www.anime-planet.com/users/U") + _ap_profile(manga_reading=1))
-        self._save(
-            "manga-reading.html",
-            _saved_from("https://www.anime-planet.com/users/U/manga/reading?per_page=560")
-            + _ap_page(_ap_card(1, "Alpha")),
-        )
-
-        self._import()
-
-        self.assertEqual(self._exported("Reading"), {1: "Alpha"})
-
-    def test_a_noted_address_off_anime_planet_or_off_the_users_pages_is_not_checked(self):
-        self._save("profile.html", _saved_from("file:///C:/Users/me/profile.html") + _ap_profile(manga_reading=1))
-        self._save("manga-reading.html", _saved_from("https://example.com/x") + _ap_page(_ap_card(1, "Alpha")))
-
-        self._import()
-
-        self.assertEqual(self._exported("Reading"), {1: "Alpha"})
-
-    def test_a_profile_noted_as_another_users_is_refused(self):
-        url = "https://www.anime-planet.com/users/someone"
-        self._save("profile.html", _saved_from(url) + _ap_profile(manga_reading=1))
-
-        self.assertIn(f"profile.html was saved from {url}", self._refused())
-
-    def test_a_page_saved_as_another_type_says_which_type_to_choose(self):
-        """A "Single File" save is profile.mhtml; asking for profile.html again
-        did not say what went wrong."""
-        self._save("profile.mhtml", "From: <Saved by Blink>")
-
-        text = self._refused()
-
-        self.assertIn("profile.mhtml is not saved as a web page", text)
-        self.assertIn("Webpage, HTML only", text)
-
-    def test_the_owner_check_ignores_letter_case(self):
-        self._save("profile.html", _ap_profile(manga_reading=1).replace("/users/u/", "/users/U/"))
-        self._save("manga-reading.html", _ap_page(_ap_card(1, "Alpha")))
-
-        self._import()
-
-        self.assertEqual(self._exported("Reading"), {1: "Alpha"})
-
-    def test_two_copies_of_one_page_are_not_guessed_between(self):
-        self._save("profile.html", _ap_profile(manga_reading=1))
-        self._save("profile.htm", _ap_profile(manga_reading=1))
-
-        text = self._refused()
-
-        self.assertRegex(text, r"profile\.htm \(saved .+\), profile\.html \(saved .+\)")
-
-    def test_ctrl_c_at_the_delete_question_keeps_the_pages_and_the_export(self):
-        self._save("profile.html", _ap_profile(manga_reading=1))
-        self._save("manga-reading.html", _ap_page(_ap_card(1, "Alpha")))
-
-        with contextlib.redirect_stdout(io.StringIO()):
-            text = self._import(answers=[KeyboardInterrupt])
-
-        self.assertIn("Kept the saved pages", text)
-        self.assertEqual(len(os.listdir(self.import_dir)), 2)
-        self.assertEqual(self._exported("Reading"), {1: "Alpha"})
-
-    def test_a_file_with_no_web_page_in_it_is_named(self):
-        """lxml raises ParserError, not ValueError, for these; it reached the
-        menu with a traceback."""
-        for name, html in (
-            ("profile.html", "<!-- saved from somewhere -->"),
-            ("manga-reading.html", "<!-- nothing -->"),
-        ):
-            with self.subTest(name):
-                self._save("profile.html", _ap_profile(manga_reading=1))
-                self._save(name, html)
-                text = self._refused()
-                self.assertIn(f"{name} holds no web page", text)
-
-    def test_a_page_that_declares_its_encoding_is_read(self):
-        """lxml refuses decoded text that still declares an encoding."""
-        declaration = '<?xml version="1.0" encoding="utf-8"?>\n'
-        self._save("profile.html", declaration + _ap_profile(manga_reading=1))
-        self._save("manga-reading.html", declaration + _ap_page(_ap_card(1, "Alpha")))
-
-        self._import()
-
-        self.assertEqual(self._exported("Reading"), {1: "Alpha"})
-
-    def test_a_page_that_is_not_utf8_is_named(self):
-        self._save("profile.html", "<p>café</p>", encoding="latin-1")
-
-        text = self._refused()
-
-        self.assertIn("profile.html is not UTF-8", text)
-
-    def test_a_profile_with_every_list_at_zero_saves_nothing(self):
-        self._save("profile.html", _ap_profile(manga_reading=0))
-
-        text = self._import()
-
-        self.assertIn("No non-empty Anime-Planet lists", text)
-        self.assertEqual(self._folders(), [])
-
-    def test_without_ap_username_nothing_is_read(self):
-        with patch.object(mu, "AP_USERNAME", ""):
-            text = self._import()
-        self.assertIn("AP_USERNAME is not set", text)
-        self.assertFalse(os.path.isdir(self.import_dir))
-
-    def test_option_5_is_on_the_menu(self):
+    def test_option_4_is_on_the_menu(self):
         calls = []
         with (
             patch.object(mu, "check_site_reachable", return_value=True),
             patch.object(mu, "login", return_value="tok"),
             patch.object(mu, "logout"),
-            patch.object(mu, "run_anime_planet_import", lambda _client: calls.append("import")),
+            patch.object(mu, "run_anime_planet_export", lambda _client: calls.append("export")),
             patch("httpx.Client", return_value=MagicMock()),
-            patch("builtins.input", side_effect=["5", "0"]),
+            patch("builtins.input", side_effect=["4", "0"]),
             contextlib.redirect_stdout(io.StringIO()) as out,
         ):
             mu.main()
 
-        self.assertEqual(calls, ["import"])
-        self.assertIn("5. Import my Anime-Planet lists", out.getvalue())
+        self.assertEqual(calls, ["export"])
+        self.assertIn("4. Scan my Anime-Planet lists", out.getvalue())
 
 
 # ==================== related-series discovery ====================

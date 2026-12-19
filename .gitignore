@@ -55,8 +55,6 @@ logs/
 
 # Project local data (generated at runtime)
 /exports/
-# Anime-Planet pages saved from a browser for option 5
-/imports/
 
 
 # Coverage output

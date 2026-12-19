@@ -1,4 +1,4 @@
-"""Check MangaUpdates and Anime-Planet for changes that would break this tool.
+"""Check MangaUpdates for changes that would break this tool.
 
 Run monthly by .github/workflows/site-check.yml, which opens an issue when a
 check fails, comments on it while it stays open, and closes it once a run
@@ -7,15 +7,16 @@ passes again. Also runnable by hand from the project root:
     python tests/site_check.py [--report FILE]
 
 Every check runs this tool's own code against today's responses: the list
-and page validation in fetch_lists and _fetch_list_page, the fields the
-related and finished checks read from a series, and the Anime-Planet profile
-and list parsers. So a check fails when the tool itself would, not merely
-when a response looks different.
+and page validation in fetch_lists and _fetch_list_page, and the fields the
+related and finished checks read from a series. So a check fails when the
+tool itself would, not merely when a response looks different.
 
 Without credentials only the public API is read: a series search and one
 series' details. With MU_USERNAME and MU_PASSWORD it also logs in and reads
-the list index and one page of one list; with AP_USERNAME it reads that
-public Anime-Planet profile and one of its lists. Nothing is ever changed.
+the list index and one page of one list. Nothing is ever changed.
+
+Anime-Planet is not checked: the tool never contacts it. Option 4 reads the
+export files your browser downloads there.
 
 The report carries check names, status codes and counts only -- never a
 username, list names or titles -- because the issue it feeds may be public.
@@ -31,6 +32,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+import re
 import sys
 import traceback
 from dataclasses import dataclass
@@ -50,6 +52,13 @@ _MARK = {PASS: "✅ pass", FAIL: "❌ fail", UNREACHABLE: "⚠️ unreachable", 
 # A long-running series to look up. Any search hit will do; only the fields
 # of the series it leads to are checked.
 PROBE_SEARCH = "Berserk"
+
+# Titles of the pages bot protection shows instead of the site: Cloudflare's
+# "Just a moment...", its older "Attention Required!", and the like.
+_BOT_CHECK_TITLE_RE = re.compile(
+    r"<title>\s*(just a moment|attention required|checking your browser|ddos-guard)",
+    re.IGNORECASE,
+)
 
 
 @dataclass
@@ -74,9 +83,14 @@ def silence_console_log() -> None:
             handler.setLevel(logging.CRITICAL + 1)
 
 
+def is_bot_check(resp: httpx.Response) -> bool:
+    """Whether a response is a bot check: Cloudflare's own header, or the page's title."""
+    return resp.headers.get("cf-mitigated", "").lower() == "challenge" or bool(_BOT_CHECK_TITLE_RE.search(resp.text))
+
+
 def unreachable_reason(resp: httpx.Response) -> str | None:
     """Why a response says nothing about the site, or None if it does."""
-    challenged = main._is_bot_check(resp)
+    challenged = is_bot_check(resp)
     if resp.status_code in (403, 407, 429) or resp.status_code >= 500:
         return f"HTTP {resp.status_code}" + (" (bot check)" if challenged else "")
     if challenged:
@@ -194,42 +208,6 @@ def check_account(client: httpx.Client) -> tuple[list[Result], int | None]:
     return results, series_id
 
 
-def check_anime_planet(username: str) -> list[Result]:
-    ap = main._AnimePlanetClient()
-    try:
-        url = main.AP_BASE_URL + main._ap_user_profile_path(username)
-        try:
-            profile = checked(lambda: ap.get(main._ap_user_profile_path(username)), url)
-        except UnreachableError as exc:
-            return [Result("Anime-Planet profile", UNREACHABLE, str(exc))]
-        if profile.status_code >= 400:
-            return [Result("Anime-Planet profile", FAIL, f"HTTP {profile.status_code} for the profile page")]
-        try:
-            counted = main._ap_parse_profile_list_counts(profile.text)
-        except ValueError:
-            # The message names the list's URL, which carries the username.
-            return [Result("Anime-Planet profile", FAIL, "a list count is unreadable, so option 4 would stop")]
-        # Empty lists are returned too; only a non-empty one can show cards.
-        lists = [info for info in counted if info[3] > 0]
-        if not lists:
-            return [Result("Anime-Planet profile", FAIL, "no list counts found, so option 4 would export nothing")]
-        results = [Result("Anime-Planet profile", PASS, f"{len(lists)} non-empty list(s)")]
-        list_type = lists[0][0]
-        try:
-            entries = main._ap_fetch_list_page(ap, username, list_type, 1, 35)
-        except httpx.HTTPError as exc:
-            return [*results, http_failure("Anime-Planet list", exc)]
-        if not entries:
-            results.append(Result("Anime-Planet list", FAIL, "no entries parsed from a list the profile counts"))
-        elif not any(e["record"]["series"]["url"] for e in entries):
-            results.append(Result("Anime-Planet list", FAIL, f"{len(entries)} entries but none has a link"))
-        else:
-            results.append(Result("Anime-Planet list", PASS, f"{len(entries)} entries on page 1"))
-        return results
-    finally:
-        ap.close()
-
-
 def run_checks() -> list[Result]:
     results: list[Result] = []
     with httpx.Client(timeout=30) as client:
@@ -246,10 +224,6 @@ def run_checks() -> list[Result]:
         elif search.status == PASS:
             results.append(Result("series details", SKIPPED, "no series id to look up"))
         results.extend(account)
-    if main.AP_USERNAME:
-        results.extend(check_anime_planet(main.AP_USERNAME))
-    else:
-        results.append(Result("Anime-Planet profile", SKIPPED, "set AP_USERNAME to check the Anime-Planet export"))
     return results
 
 
@@ -275,7 +249,7 @@ def render(results: list[Result], today: date) -> str:
 
 
 def main_cli(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Check MangaUpdates and Anime-Planet for breaking changes.")
+    ap = argparse.ArgumentParser(description="Check MangaUpdates for breaking changes.")
     ap.add_argument("--report", help="also write the markdown report to this file")
     args = ap.parse_args(argv)
     silence_console_log()
