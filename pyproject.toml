@@ -12,7 +12,7 @@ requires-python = ">=3.11"
 dependencies = ["httpx>=0.29.0", "python-dotenv>=1.2.4"]
 
 [project.optional-dependencies]
-dev = ["pytest>=9.2.0", "ruff>=0.17.7", "pyright>=1.1.414"]
+dev = ["pytest>=9.2.0", "ruff>=0.17.8", "pyright>=1.1.414"]
 
 [project.scripts]
 mangaupdates-scraper = "main:_run_cli"
