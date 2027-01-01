@@ -28,6 +28,7 @@ from config.config import (
     PASSWORD,
     RETRY_DELAY,
     SERIES_LOOKUP_WORKERS,
+    USER_AGENT,
     USERNAME,
     ensure_env_file,
     setup_logging,
@@ -1854,7 +1855,7 @@ def _run_option(client: httpx.Client, action: Callable[[httpx.Client], None]) ->
 def main():
     print_header()
 
-    with httpx.Client(timeout=30) as client:
+    with httpx.Client(timeout=30, headers={"User-Agent": USER_AGENT}) as client:
         log.info("")
         log.info("Checking MangaUpdates API availability...")
         reachable = check_site_reachable(client)
