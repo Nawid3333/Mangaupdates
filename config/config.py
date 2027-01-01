@@ -2,6 +2,7 @@ import contextlib
 import logging
 import os
 import sys
+from importlib import metadata
 from logging.handlers import RotatingFileHandler
 
 from dotenv import load_dotenv
@@ -84,6 +85,22 @@ os.makedirs(LOGS_DIR, exist_ok=True)
 
 # API
 API_BASE_URL = "https://api.mangaupdates.com/v1"
+
+
+def _user_agent() -> str:
+    """Name this tool and where to reach its author, as the API's policy asks.
+
+    The Acceptable Use Policy on https://api.mangaupdates.com/ gives generic
+    agents, which httpx's default is, the lowest priority and may block them.
+    A plain checkout has no package metadata, so it sends no version.
+    """
+    name = "mangaupdates-scraper"
+    with contextlib.suppress(metadata.PackageNotFoundError):
+        name = f"{name}/{metadata.version(name)}"
+    return f"{name} (+https://github.com/Nawid3333/Mangaupdates)"
+
+
+USER_AGENT = _user_agent()
 
 # Export settings
 MAX_EXPORTS = 3  # Number of dated export folders to keep

@@ -26,6 +26,7 @@ os.environ.setdefault("MU_USERNAME", "test")
 os.environ.setdefault("MU_PASSWORD", "test")
 
 import main as mu  # noqa: E402
+from config import config  # noqa: E402
 
 # Tests must never write to the real logs/ directory. setup_logging attaches a
 # RotatingFileHandler to the production log file, and one run of this suite put
@@ -911,6 +912,31 @@ class TestStartupAndMenuGuards(unittest.TestCase):
         ):
             mu.main()
         self.assertEqual(ran, ["1"], "an invalid choice must not end the session or run anything")
+
+
+class TestUserAgent(unittest.TestCase):
+    def test_main_identifies_the_tool_to_the_api(self):
+        """The API may block generic agents, so httpx's default must not go out."""
+        sent = []
+
+        def answer(request):
+            sent.append(request.headers["User-Agent"])
+            return httpx.Response(503)  # "unreachable" ends main() after one request
+
+        real_client = httpx.Client
+        with (
+            patch("httpx.Client", lambda **kw: real_client(transport=httpx.MockTransport(answer), **kw)),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            mu.main()
+        self.assertEqual(sent, [mu.USER_AGENT])
+
+    def test_the_version_is_sent_only_when_it_is_known(self):
+        contact = "(+https://github.com/Nawid3333/Mangaupdates)"
+        with patch.object(config.metadata, "version", return_value="1.2.3"):
+            self.assertEqual(config._user_agent(), f"mangaupdates-scraper/1.2.3 {contact}")
+        with patch.object(config.metadata, "version", side_effect=config.metadata.PackageNotFoundError):
+            self.assertEqual(config._user_agent(), f"mangaupdates-scraper {contact}")
 
 
 class TestRotateWithoutExportsDir(unittest.TestCase):

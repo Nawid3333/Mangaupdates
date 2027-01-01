@@ -49,10 +49,12 @@ class FakeSites:
         }
         self.routes.update(overrides or {})
         self.requests: list[tuple[str, str, str]] = []
+        self.user_agents: set[str] = set()
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         key = (request.method, request.url.host, request.url.path)
         self.requests.append(key)
+        self.user_agents.add(request.headers["User-Agent"])
         if key[2].startswith("/v1/lists") and request.headers.get("Authorization") != "Bearer tok":
             return httpx.Response(401, json={"status": "exception"})
         status, body = self.routes.get(key, (404, {"status": "exception", "reason": "not found"}))
@@ -91,6 +93,11 @@ def with_series(**changes) -> tuple[int, dict]:
 
 
 class HealthySitesTests(unittest.TestCase):
+    def test_every_request_identifies_the_tool(self):
+        sites = FakeSites()
+        run(sites, account=True)
+        self.assertEqual(sites.user_agents, {mu.USER_AGENT})
+
     def test_the_public_checks_pass_and_the_account_ones_are_skipped(self):
         results = run(FakeSites())
         self.assertEqual(

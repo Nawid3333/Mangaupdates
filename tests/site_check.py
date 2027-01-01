@@ -207,7 +207,7 @@ def check_account(client: httpx.Client) -> tuple[list[Result], int | None]:
 
 def run_checks() -> list[Result]:
     results: list[Result] = []
-    with httpx.Client(timeout=30) as client:
+    with httpx.Client(timeout=30, headers={"User-Agent": main.USER_AGENT}) as client:
         search, series_id = search_series_id(client)
         results.append(search)
         if main.USERNAME and main.PASSWORD:
